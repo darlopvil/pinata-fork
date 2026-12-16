@@ -19,6 +19,10 @@ services:
       # Optional image proxy that recompresses images (pinata-proxy below).
       # Remove this line and the pinata-proxy service to fetch images directly.
       - PINATA_IMAGE_BACKEND=http://pinata-proxy:8081
+      # Requests to Pinterest go through the sidecar, with a browser's TLS and
+      # HTTP/2 fingerprint (see README). Remove it and the pinata-sidecar
+      # service to let Pinata talk to Pinterest itself.
+      - PINATA_HTTP_SIDECAR=http://pinata-sidecar:35358/fetch
       # Optional disk cache for images, search pages and pins. Uncomment these
       # lines and the volume below to enable it. Caps are in MB.
       # - PINATA_CACHE_DIR=/cache
@@ -30,6 +34,17 @@ services:
       # - PINATA_PINTEREST_CSRF=${PINATA_PINTEREST_CSRF}
     # volumes:
     #   - pinata-cache:/cache
+    networks:
+      - pinata
+
+  pinata-sidecar:
+    build: ./sidecar
+    image: pinata-sidecar
+    container_name: pinata-sidecar
+    restart: unless-stopped
+    environment:
+      - IMPERSONATE=firefox160 # a Firefox profile of the installed curl_cffi
+    # No ports: only Pinata talks to it, and it only fetches https://*.pinterest.com.
     networks:
       - pinata
 

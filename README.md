@@ -58,6 +58,7 @@ Behavior:
 - Clone this repo: `git clone https://github.com/darlopvil/pinata-fork.git pinata && cd pinata`
 - Copy the example: `cp compose.example.yml compose.yml`. `compose.yml` is git-ignored, so your settings and key never get committed.
 - Set `PINATA_BOOKMARK_KEY` (see below).
+- The HTTP sidecar (see below) is recommended: keep the `pinata-sidecar` service and `PINATA_HTTP_SIDECAR`.
 - The image proxy is optional: remove the `pinata-proxy` service and `PINATA_IMAGE_BACKEND` to fetch images directly.
 - `docker compose up -d --build`
 - To update: `git pull && docker compose up -d --build`
@@ -80,6 +81,7 @@ Requires Go 1.26 or newer. Pinata listens on port 8080.
 | `PINATA_CACHE_DIR` | Directory for the disk cache, e.g. a mounted volume at `/cache`. Empty: no cache, nothing is written to disk. |
 | `PINATA_CACHE_IMAGES_MB` | Size cap of the image cache, in MB (default 1024). The least recently used images go first. |
 | `PINATA_CACHE_API_MB` | Size cap of the cache of search pages, profiles, boards and pins, in MB (default 64). |
+| `PINATA_HTTP_SIDECAR` | URL of the HTTP sidecar's `/fetch`, e.g. `http://pinata-sidecar:35358/fetch` (see HTTP sidecar). Empty: Pinata talks to Pinterest itself. |
 | `PINATA_PINTEREST_SESSION`, `PINATA_PINTEREST_CSRF` | The `_pinterest_sess` and `csrftoken` cookies of an optional throwaway account, used for board pages only (see Pinterest account). Empty: no account. |
 
 ### Monitoring
@@ -90,10 +92,28 @@ Requires Go 1.26 or newer. Pinata listens on port 8080.
 pinata: ok
 account: on
 pinterest: ok
+sidecar: ok
 ```
 
 - `account`: `none` without an account; `on` while it logs in; `off` once Pinterest stopped taking it (set new cookies and restart).
 - `pinterest`: `rate-limited` when Pinterest's latest answer to the instance was a 429, `ok` again as soon as it answers normally. It reflects real traffic, so a monitor that also opens a search now and then keeps it current.
+- `sidecar`: `none` without the HTTP sidecar; `ok` while its latest request worked; `failing` when it didn't answer or couldn't reach Pinterest.
+
+### HTTP sidecar (recommended)
+
+On its own, Pinata talks to Pinterest with Go's TLS handshake over HTTP/1.1, which no browser has, whatever User-Agent it sends. Pinterest can tell, and it has stopped serving instances' addresses without an account after weeks of requests like that. `sidecar/` is a small service built on [curl_cffi](https://github.com/lexiforest/curl_cffi) that sends the same requests, with the headers Pinata chooses, using Firefox's TLS and HTTP/2 fingerprint, and asks for compressed responses as the browser does. Every request to Pinterest's own hosts goes through it (its API and its short links, with an account or without); images and videos still come from the CDN directly. It only fetches `https://*.pinterest.com` (`ALLOWED_HOSTS`), so it can't be used as an open proxy, and it publishes no port.
+
+`compose.example.yml` includes it and turns it on with `PINATA_HTTP_SIDECAR=http://pinata-sidecar:35358/fetch`. Whatever goes out through the sidecar leaves from the sidecar's network, not Pinata's.
+
+Browser fingerprints age. To move to a newer profile:
+
+1. Bump `curl_cffi` in `sidecar/Dockerfile` and rebuild the sidecar.
+2. List its Firefox profiles:
+   `docker run --rm pinata-sidecar python -c "from curl_cffi.requests import BrowserType; print([b.value for b in BrowserType if 'firefox' in b.value])"`
+3. Set `IMPERSONATE` to the newest one, and `browserUserAgent` in `main.go` to a matching Firefox version.
+4. Compare the JA4 that the profile shows with your browser's:
+   `docker exec pinata-sidecar python -c "from curl_cffi import requests; print(requests.get('https://tls.browserleaks.com/json', impersonate='firefox160').text)"`
+   (with your profile), and https://tls.browserleaks.com/json in Firefox.
 
 ### Behind a reverse proxy
 

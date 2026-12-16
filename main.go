@@ -44,7 +44,7 @@ import (
 
 var httpClient = &http.Client{
 	Timeout: 15 * time.Second,
-	Transport: pinterestStatus{&http.Transport{
+	Transport: pinterestStatus{viaSidecar{&http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 
 		DialContext: (&net.Dialer{
@@ -56,7 +56,107 @@ var httpClient = &http.Client{
 		MaxIdleConnsPerHost: 3,
 		IdleConnTimeout:     60 * time.Second,
 		TLSHandshakeTimeout: 8 * time.Second,
-	}},
+	}}},
+}
+
+// ---------- HTTP sidecar ----------
+// Go's TLS handshake, and HTTP/1.1, tell any server that Pinata is a
+// program, whatever its User-Agent says. With PINATA_HTTP_SIDECAR set, every
+// request to Pinterest's own hosts (its API and its short links) goes
+// through sidecar/, which sends it with Firefox's TLS and HTTP/2 fingerprint
+// (curl_cffi). Images and videos still come from the CDN directly.
+
+// browserUserAgent is the User-Agent of every request Pinata makes: the
+// Firefox whose fingerprint the sidecar has.
+const browserUserAgent = "Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0"
+
+var (
+	sidecarURL     string // PINATA_HTTP_SIDECAR
+	sidecarFailing atomic.Bool
+	// sidecarClient talks to the sidecar on the local network: no proxy.
+	sidecarClient = &http.Client{Transport: &http.Transport{MaxIdleConns: 4, IdleConnTimeout: 60 * time.Second}}
+)
+
+// viaSidecar sends requests to Pinterest's hosts through the sidecar, when
+// there is one, and everything else as before.
+type viaSidecar struct{ http.RoundTripper }
+
+func (t viaSidecar) RoundTrip(req *http.Request) (*http.Response, error) {
+	if sidecarURL == "" || req.URL.Scheme != "https" || !isPinterestHost(req.URL.Hostname()) {
+		return t.RoundTripper.RoundTrip(req)
+	}
+	var body []byte
+	if req.Body != nil {
+		b, err := io.ReadAll(io.LimitReader(req.Body, 1<<20))
+		req.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		body = b
+	}
+	// The sidecar sends the headers in this order: the browser's first, then
+	// the request's own, sorted so that every request has the same shape.
+	var headers [][2]string
+	if req.Header.Get("User-Agent") == "" {
+		headers = append(headers, [2]string{"User-Agent", browserUserAgent})
+	}
+	if req.Header.Get("Accept-Encoding") == "" {
+		headers = append(headers, [2]string{"Accept-Encoding", "gzip, deflate, br, zstd"})
+	}
+	names := make([]string, 0, len(req.Header))
+	for name := range req.Header {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		for _, v := range req.Header[name] {
+			headers = append(headers, [2]string{name, v})
+		}
+	}
+	payload, err := json.Marshal(map[string]any{"url": req.URL.String(), "method": req.Method, "headers": headers, "body": base64.StdEncoding.EncodeToString(body)})
+	if err != nil {
+		return nil, err
+	}
+	sreq, err := http.NewRequestWithContext(req.Context(), "POST", sidecarURL, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	sreq.Header.Set("Content-Type", "application/json")
+	sresp, err := sidecarClient.Do(sreq)
+	if err != nil {
+		sidecarFailing.Store(true)
+		return nil, fmt.Errorf("sidecar: %w", err)
+	}
+	defer sresp.Body.Close()
+	var out struct {
+		Status  int         `json:"status"`
+		Headers [][2]string `json:"headers"`
+		Body    string      `json:"body"`
+		Error   string      `json:"error"`
+	}
+	if err := json.NewDecoder(io.LimitReader(sresp.Body, 48<<20)).Decode(&out); err != nil {
+		sidecarFailing.Store(true)
+		return nil, fmt.Errorf("sidecar: unreadable answer (%s): %w", sresp.Status, err)
+	}
+	if out.Error != "" || out.Status == 0 {
+		sidecarFailing.Store(true)
+		return nil, fmt.Errorf("sidecar: %s", firstNonEmpty(out.Error, sresp.Status))
+	}
+	b, err := base64.StdEncoding.DecodeString(out.Body)
+	if err != nil {
+		sidecarFailing.Store(true)
+		return nil, fmt.Errorf("sidecar: bad body: %w", err)
+	}
+	sidecarFailing.Store(false)
+	h := http.Header{}
+	for _, kv := range out.Headers {
+		h.Add(kv[0], kv[1])
+	}
+	return &http.Response{
+		Status: fmt.Sprintf("%d %s", out.Status, http.StatusText(out.Status)), StatusCode: out.Status,
+		Proto: "HTTP/2.0", ProtoMajor: 2, Header: h, Request: req,
+		Body: io.NopCloser(bytes.NewReader(b)), ContentLength: int64(len(b)),
+	}, nil
 }
 
 var copyBufPool = sync.Pool{
@@ -548,6 +648,15 @@ func init() {
 	}
 
 	imageBackendBase = strings.TrimRight(strings.TrimSpace(os.Getenv("PINATA_IMAGE_BACKEND")), "/")
+
+	if v := strings.TrimSpace(os.Getenv("PINATA_HTTP_SIDECAR")); v != "" {
+		if u, err := url.Parse(v); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+			sidecarURL = v
+			log.Printf("HTTP sidecar enabled: requests to Pinterest go through %s", u.Host)
+		} else {
+			log.Println("PINATA_HTTP_SIDECAR is not an http(s) URL; no sidecar")
+		}
+	}
 
 	// PINATA_PINTEREST_SESSION and PINATA_PINTEREST_CSRF: the cookies of an
 	// optional throwaway account (see accountOn).
@@ -1051,9 +1160,16 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 	if pinterestLimited.Load() {
 		pinterest = "rate-limited"
 	}
+	sidecar := "none"
+	if sidecarURL != "" {
+		sidecar = "ok"
+		if sidecarFailing.Load() {
+			sidecar = "failing"
+		}
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	_, _ = fmt.Fprintf(w, "pinata: ok\naccount: %s\npinterest: %s\n", account, pinterest)
+	_, _ = fmt.Fprintf(w, "pinata: ok\naccount: %s\npinterest: %s\nsidecar: %s\n", account, pinterest, sidecar)
 }
 
 // robotsHandler asks crawlers to stay off the instance: every page they
@@ -1444,7 +1560,7 @@ func shortLinkHandler(w http.ResponseWriter, r *http.Request) {
 		renderErrorPage(w, r, http.StatusInternalServerError, "Couldn't build the request to Pinterest.")
 		return
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:145.0) Gecko/20100101 Firefox/145.0")
+	req.Header.Set("User-Agent", browserUserAgent)
 	resp, err := shortLinkClient.Do(req)
 	if err != nil {
 		renderFetchError(w, r, "short link", err)
@@ -1604,7 +1720,7 @@ func pinterestResource(w http.ResponseWriter, r *http.Request, what, resource, h
 	}
 	req.Header.Set("x-pinterest-pws-handler", handler)
 	if account {
-		req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:145.0) Gecko/20100101 Firefox/145.0")
+		req.Header.Set("User-Agent", browserUserAgent)
 		req.Header.Set("Cookie", "_pinterest_sess="+pinterestSession+"; csrftoken="+pinterestCSRF)
 		req.Header.Set("x-csrftoken", pinterestCSRF)
 		if h := accountHost.Load(); h != nil {
@@ -3124,7 +3240,7 @@ func videoProxyHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed", http.StatusBadGateway)
 		return
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:145.0) Gecko/20100101 Firefox/145.0")
+	req.Header.Set("User-Agent", browserUserAgent)
 	if rg := r.Header.Get("Range"); rg != "" && len(rg) < 100 {
 		req.Header.Set("Range", rg)
 	}
@@ -3274,7 +3390,7 @@ func imageProxyHandler(w http.ResponseWriter, r *http.Request) {
 		req, err = http.NewRequestWithContext(ctx, "GET", backendURL, nil)
 	} else {
 		req, err = http.NewRequestWithContext(ctx, "GET", parsed.String(), nil)
-		req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:145.0) Gecko/20100101 Firefox/145.0")
+		req.Header.Set("User-Agent", browserUserAgent)
 	}
 	if err != nil {
 		http.Error(w, "failed", http.StatusBadGateway)
@@ -3420,7 +3536,7 @@ func thumbImageProxyHandler(w http.ResponseWriter, r *http.Request) {
 		req, err = http.NewRequestWithContext(ctx, "GET", backendURL, nil)
 	} else {
 		req, err = http.NewRequestWithContext(ctx, "GET", parsed.String(), nil)
-		req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:145.0) Gecko/20100101 Firefox/145.0")
+		req.Header.Set("User-Agent", browserUserAgent)
 	}
 	if err != nil {
 		http.Error(w, "failed", http.StatusBadGateway)
