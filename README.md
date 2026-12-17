@@ -136,6 +136,8 @@ A logged-out visitor can't move around Pinterest: a sign-in dialog covers every 
 
 A visitor gets no further than that: a sign-in dialog covers the rest. With the optional account (below), Pinata goes on as a logged-in user does, without page loads: the next pages of a search (from the visitor's bookmark: measured to work) and of related pins, and boards, with the web app's options and the headers measured logged in. Like any browser's, the account's session starts with a page load: the home page, when it has no cookies from one (they last a day). Without one, those next pages are still asked for logged out, which no logged-out browser can do, and so are a profile's next pins, which logged-in profiles don't show.
 
+When Pinterest refuses or fails a request, asking again at once changes nothing, and it is the requests Pinterest counts when it rate-limits or blocks an address. So Pinata remembers each failure and answers the same request with it, without asking Pinterest: a pin that doesn't exist, and any 404, for 10 minutes (Pinterest answers a missing pin's page with 200, without the pin, and says so inside: measured), a refusal (403) for a minute, a failure of Pinterest's (5xx) for 30 seconds. A rate limit (429) holds every request to Pinterest for as long as it says (`Retry-After`, up to 10 minutes), or a minute.
+
 ## JavaScript
 
 Everything in Pinata works without JavaScript. Two short scripts make some pages better, both served by the instance and labelled for GNU LibreJS:

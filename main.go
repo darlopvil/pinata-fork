@@ -45,7 +45,7 @@ import (
 
 var httpClient = &http.Client{
 	Timeout: 15 * time.Second,
-	Transport: pinterestStatus{viaSidecar{&http.Transport{
+	Transport: rememberFailures{pinterestStatus{viaSidecar{&http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 
 		DialContext: (&net.Dialer{
@@ -57,7 +57,130 @@ var httpClient = &http.Client{
 		MaxIdleConnsPerHost: 3,
 		IdleConnTimeout:     60 * time.Second,
 		TLSHandshakeTimeout: 8 * time.Second,
-	}}},
+	}}}},
+}
+
+// ---------- remembered failures ----------
+// When Pinterest refuses or fails a request, asking again at once changes
+// nothing, and it is the requests Pinterest counts when it rate-limits or
+// blocks an address: a reload, another tab or a crawler would repeat them.
+// So Pinata remembers each failure for a while and answers the same request
+// with it, without asking Pinterest: a pin or profile that doesn't exist
+// (404, 410) for 10 minutes, a refusal (403) for a minute, a failure of
+// Pinterest's (5xx) for 30 seconds. A rate limit (429) holds every request
+// to Pinterest, from both browsers, for as long as Pinterest says
+// (Retry-After, up to 10 minutes), or a minute.
+
+type rememberFailures struct{ http.RoundTripper }
+
+type failure struct {
+	status int
+	until  time.Time
+}
+
+var (
+	failuresMu sync.Mutex
+	failures   = map[string]failure{}
+	// rateLimitedUntil is when Pinata asks Pinterest again after a 429, in
+	// Unix nanoseconds.
+	rateLimitedUntil atomic.Int64
+)
+
+const maxFailures = 4096
+
+func (t rememberFailures) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !isPinterestHost(req.URL.Hostname()) {
+		return t.RoundTripper.RoundTrip(req)
+	}
+	now := time.Now()
+	if until := rateLimitedUntil.Load(); now.UnixNano() < until {
+		return remembered(req, http.StatusTooManyRequests, time.Unix(0, until).Sub(now)), nil
+	}
+	key := ""
+	if req.Method == "GET" {
+		key = failureKey(req)
+		failuresMu.Lock()
+		f, ok := failures[key]
+		failuresMu.Unlock()
+		if ok && now.Before(f.until) {
+			return remembered(req, f.status, f.until.Sub(now)), nil
+		}
+	}
+	resp, err := t.RoundTripper.RoundTrip(req)
+	if err != nil {
+		return resp, err
+	}
+	var hold time.Duration
+	switch s := resp.StatusCode; {
+	case s == http.StatusTooManyRequests:
+		hold = time.Minute
+		if secs, err := strconv.Atoi(strings.TrimSpace(resp.Header.Get("Retry-After"))); err == nil && secs > 0 {
+			hold = min(time.Duration(secs)*time.Second, 10*time.Minute)
+		}
+		rateLimitedUntil.Store(now.Add(hold).UnixNano())
+		return resp, nil
+	case s == http.StatusNotFound || s == http.StatusGone:
+		hold = 10 * time.Minute
+	case s == http.StatusForbidden:
+		hold = time.Minute
+	case s >= 500:
+		hold = 30 * time.Second
+	}
+	if hold > 0 && key != "" {
+		remember(key, resp.StatusCode, hold)
+	}
+	return resp, nil
+}
+
+func remember(key string, status int, hold time.Duration) {
+	now := time.Now()
+	failuresMu.Lock()
+	defer failuresMu.Unlock()
+	if len(failures) >= maxFailures {
+		for k, f := range failures {
+			if !now.Before(f.until) {
+				delete(failures, k)
+			}
+		}
+		if len(failures) >= maxFailures {
+			failures = map[string]failure{}
+		}
+	}
+	failures[key] = failure{status, now.Add(hold)}
+}
+
+// rememberFailure remembers a failure Pinterest answered with a success, as
+// a pin that doesn't exist: the browser client's GET of rawURL gets status
+// for hold.
+func rememberFailure(client, rawURL string, status int, hold time.Duration) {
+	req, err := http.NewRequestWithContext(context.WithValue(context.Background(), sidecarClientKey{}, client), "GET", rawURL, nil)
+	if err == nil {
+		remember(failureKey(req), status, hold)
+	}
+}
+
+// failureKey is what makes two requests the same: the browser that sends
+// it and its address, without the timestamp the web app adds to API
+// requests ("_").
+func failureKey(req *http.Request) string {
+	client, _ := req.Context().Value(sidecarClientKey{}).(string)
+	u := *req.URL
+	q := u.Query()
+	q.Del("_")
+	u.RawQuery = q.Encode()
+	return client + " " + u.String()
+}
+
+// remembered is a remembered failure, as the response Pinterest gave.
+func remembered(req *http.Request, status int, left time.Duration) *http.Response {
+	h := http.Header{"Content-Type": {"application/json"}, "X-Pinata-Remembered": {"1"}}
+	if status == http.StatusTooManyRequests {
+		h.Set("Retry-After", strconv.Itoa(int(left.Seconds())+1))
+	}
+	return &http.Response{
+		Status: http.StatusText(status), StatusCode: status, Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+		Header: h, Body: io.NopCloser(strings.NewReader("{}")), ContentLength: 2, Request: req,
+	}
 }
 
 // ---------- HTTP sidecar ----------
@@ -582,6 +705,11 @@ func jsonText(v any) string {
 type pageResource struct {
 	Data         json.RawMessage `json:"data"`
 	NextBookmark string          `json:"nextBookmark"`
+	// Error is what Pinterest's API answered instead, when it failed, as a
+	// pin that doesn't exist (measured: httpStatus 404, data null).
+	Error *struct {
+		HTTPStatus int `json:"httpStatus"`
+	} `json:"error"`
 }
 
 // pageResources reads the resource responses Pinterest renders into a page
@@ -1418,7 +1546,8 @@ func renderSearchFeed(w http.ResponseWriter, r *http.Request, q string, body io.
 			} `json:"data"`
 		} `json:"resource_response"`
 		ClientContext struct {
-			IsBot string `json:"is_bot"`
+			IsBot           string `json:"is_bot"`
+			IsAuthenticated *bool  `json:"is_authenticated"`
 		} `json:"client_context"`
 	}
 	if err := json.NewDecoder(io.LimitReader(body, 8<<20)).Decode(&resp); !pinDecodeOK(err) {
@@ -1428,6 +1557,9 @@ func renderSearchFeed(w http.ResponseWriter, r *http.Request, q string, body io.
 	}
 	if fresh {
 		noteBot(resp.ClientContext.IsBot)
+		if in := resp.ClientContext.IsAuthenticated; in != nil && !*in && r.Context().Value(sidecarClientKey{}) == "account" {
+			accountFailed()
+		}
 	}
 	items := resp.ResourceResponse.Data.Results
 	writeFeed(w, r, `"`+q+`" - Pinata`, "/search?q="+url.QueryEscape(q), `Pinterest pins for "`+q+`", through Pinata.`, items)
@@ -2948,6 +3080,11 @@ func searchHandler(w http.ResponseWriter, r *http.Request) {
 			b, loggedIn = accountBrowser, true
 		}
 	}
+	if loggedIn {
+		// Whose answer it is, for the renderers: a logged-out answer to the
+		// account means its session no longer logs in.
+		r = r.WithContext(accountBrowser.context(r.Context()))
+	}
 	resp, err := b.api(r.Context(), method, "BaseSearchResource", "www/search/[scope].js", sourceURL, searchOptions(q, sourceURL, bookmark, loggedIn, typed))
 	if err != nil {
 		renderFetchError(w, r, "search", err)
@@ -3092,6 +3229,12 @@ func renderSearchResults(w http.ResponseWriter, r *http.Request, q string, body 
 			if tk2, err := dec.Token(); err == nil {
 				if s, ok := tk2.(string); ok && fresh {
 					noteBot(s)
+				}
+			}
+		case "is_authenticated": // the client context's
+			if tk2, err := dec.Token(); err == nil && fresh {
+				if in, ok := tk2.(bool); ok && !in && r.Context().Value(sidecarClientKey{}) == "account" {
+					accountFailed()
 				}
 			}
 		default:
@@ -3499,12 +3642,26 @@ func pinFromPinterest(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	var p *pinData
+	missing := false
 	for _, res := range pageResources(page)["PinResource"] {
 		var d pinData
 		if json.Unmarshal(res.Data, &d) == nil && d.ID == id {
 			p = &d
 			break
 		}
+		missing = missing || res.Error != nil && res.Error.HTTPStatus == http.StatusNotFound
+	}
+	if p == nil && (missing || bytes.Contains(page, []byte("PinNotFound"))) {
+		// Pinterest answers a pin that doesn't exist with its page (200),
+		// without the pin (measured). Pages with the pin in their resources
+		// carry PinResource's error instead, httpStatus 404; pages with the
+		// pin in GraphQL answers name PinNotFound, which pages of existing
+		// pins don't. Checked before relayPin, whose answers may still name
+		// the pin. Remembered as a 404, so asking again doesn't reach
+		// Pinterest.
+		rememberFailure("guest", guest.origin()+"/pin/"+id+"/", http.StatusNotFound, 10*time.Minute)
+		renderErrorPage(w, r, http.StatusNotFound, "This pin doesn't exist or was deleted.")
+		return
 	}
 	if p == nil {
 		p = relayPin(page, id)
