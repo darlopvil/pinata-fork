@@ -22,12 +22,14 @@ import base64
 import json
 import os
 import re
+import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from curl_cffi import requests
-from curl_cffi.const import CurlOpt
+from curl_cffi.const import CurlInfo, CurlOpt
 
 IMPERSONATE = os.environ.get("IMPERSONATE", "firefox160")
 ALLOWED_HOSTS = [
@@ -44,6 +46,12 @@ MAX_REQUEST = 2 << 20  # Pinata's requests are small: query strings and form bod
 # a browser opens several connections to a host under load.
 MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "4"))
 CLIENT_NAME = re.compile(r"[a-z]{1,16}")
+
+# LOG_TIMING=1 logs how long each request took, and where the time went, to
+# find out what is slow. Without what was asked for: no query, no path
+# beyond the API resource's name.
+LOG_TIMING = os.environ.get("LOG_TIMING", "") == "1"
+TIMING_INFOS = [CurlInfo.APPCONNECT_TIME, CurlInfo.STARTTRANSFER_TIME, CurlInfo.TOTAL_TIME, CurlInfo.SIZE_DOWNLOAD_T]
 
 # The body is returned already decoded, so these no longer describe it.
 DROPPED_RESPONSE_HEADERS = {"content-encoding", "content-length", "transfer-encoding"}
@@ -77,7 +85,12 @@ class Pool:
             self.count += 1
         # Its own curl handle, whichever thread uses it: a thread-local one
         # (the default) would connect anew from each request's thread.
-        return requests.Session(impersonate=IMPERSONATE, default_headers=False, use_thread_local_curl=False)
+        return requests.Session(
+            impersonate=IMPERSONATE,
+            default_headers=False,
+            use_thread_local_curl=False,
+            curl_infos=TIMING_INFOS if LOG_TIMING else [],
+        )
 
     def give(self, session, broken):
         with self.lock:
@@ -124,7 +137,9 @@ def fetch(request):
     body = base64.b64decode(request.get("body") or "")
 
     clients = pool(client)
+    started = time.monotonic()
     session = clients.take()
+    waited = time.monotonic() - started
     broken = True
     try:
         # The session's options apply to its next request; it carries one
@@ -143,6 +158,8 @@ def fetch(request):
         broken = False
     finally:
         clients.give(session, broken)
+        if LOG_TIMING:
+            log_timing(client, request.get("method") or "GET", url, waited, time.monotonic() - started, None if broken else response)
     return {
         "status": response.status_code,
         "headers": [
@@ -152,6 +169,30 @@ def fetch(request):
         ],
         "body": base64.b64encode(response.content).decode("ascii"),
     }
+
+
+def log_timing(client, method, url, waited, took, response):
+    """One line per request: who, what kind (page or API resource), status,
+    whether the connection was new, time to the first byte, total."""
+    parts = urlsplit(url)
+    what = "page"
+    if parts.path.startswith("/resource/"):
+        what = parts.path.split("/")[2][:40]
+    line = f"timing {client} {method} {parts.hostname} {what}"
+    if response is None:
+        line += f" failed after {took:.2f}s"
+    else:
+        infos = response.infos
+        connect = infos.get(CurlInfo.APPCONNECT_TIME, 0)
+        line += (
+            f" {response.status_code} | {int(infos.get(CurlInfo.SIZE_DOWNLOAD_T, 0) / 1024)} KB"
+            f" | connection {'reused' if connect == 0 else f'new {connect:.2f}s'}"
+            f" | first byte {infos.get(CurlInfo.STARTTRANSFER_TIME, 0):.2f}s"
+            f" | curl {infos.get(CurlInfo.TOTAL_TIME, 0):.2f}s | sidecar {took:.2f}s"
+        )
+    if waited > 0.01:
+        line += f" | waited {waited:.2f}s for a free session"
+    print(line, file=sys.stderr, flush=True)
 
 
 class Handler(BaseHTTPRequestHandler):

@@ -1,12 +1,13 @@
 // @license magnet:?xt=urn:btih:b8999bbaf509c08d127678643c515b9ab0836bae&dn=ISC.txt ISC
 // Loads a feed's next page by itself as the reader scrolls toward it, as
-// Pinterest's own pages do: when the "Next page" link under a grid of pins
-// comes within a screen and a half, it fetches that page from the instance
-// and adds its pins below, as a grid of their own (adding them to the same
-// grid would move every pin, as its columns rebalance), with the link moved
-// on to the page after. Pinterest gets the same requests as from clicking
-// the link, and only when the reader gets near it. Pages work without it:
-// the link stays a link.
+// Pinterest's own pages do: once the reader scrolls, and the "Next page"
+// link under a grid of pins is within three screens, it fetches that page
+// from the instance and adds its pins below, as a grid of their own (adding
+// them to the same grid would move every pin, as its columns rebalance),
+// with the link moved on to the page after. Three screens ahead, because
+// Pinterest can take about four seconds to answer (measured, logged in).
+// Pinterest gets the same requests as from clicking the link, and only when
+// the reader scrolls toward it. Pages work without it: the link stays a link.
 (function () {
   "use strict";
   if (window.pinataScroll || !("IntersectionObserver" in window) || !window.fetch || !window.DOMParser) {
@@ -32,8 +33,12 @@
         return;
       }
     }
-  }, { rootMargin: "0px 0px 150% 0px" });
-  observer.observe(pagination);
+  }, { rootMargin: "0px 0px 300% 0px" });
+  // Only once the reader scrolls: a page looked at without scrolling asks
+  // Pinterest for nothing more, however close its link is.
+  window.addEventListener("scroll", function () {
+    observer.observe(pagination);
+  }, { once: true, passive: true });
 
   function load() {
     if (busy) {
