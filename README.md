@@ -27,10 +27,13 @@ This is darlopvil's fork of [Pinata by gigirassy](https://codeberg.org/gigirassy
 - **Animated GIFs** in search results, or still images if you prefer (Animate GIFs: never).
 - **Downloaded images are named after the pin**, instead of `image_proxy`, and pin pages have a **Download** button next to "Full size".
 - **Lighter thumbnails**, resized from Pinterest's own JPEG variants instead of the full originals: on 10 test results, 148 KB instead of 20.1 MB with GIFs shown still.
-- **Talks to Pinterest like a logged-out browser**: each page loads as Firefox loads it, and asks Pinterest only for what that page asks for, with the same options, headers and cookies (see below).
+- **Talks to Pinterest like a logged-out browser**: each page loads as Firefox loads it, and asks Pinterest only for what that page asks for, with the same options, headers and cookies (see below). With the HTTP sidecar, the requests also carry Firefox's TLS and HTTP/2 fingerprint and go over kept-open connections, as a browser's do.
+- **Optional throwaway account**, used only where a visitor can't go on: whole boards, and the next pages of searches and related pins. If Pinterest stops serving the instance logged out (403), the account stands in for the visitor until Pinterest serves it again, so the instance keeps working (see Pinterest account).
+- **Fewer requests to Pinterest when it fails**: a failure is remembered for a while and answered from memory (a missing pin for 10 minutes, a refusal for a minute, a server error for 30 seconds), and a rate limit pauses every request for as long as Pinterest asks.
+- **Health check** at `/healthz` for uptime monitors: the instance, the account, the sidecar, and what Pinterest's latest answers said (rate-limited, blocked, taken for a bot), without asking Pinterest anything.
 - **Optional disk cache**: images are kept until a size cap, search pages, profiles, boards, related pins and feeds for 15 minutes, pins for an hour and short links for good, so reloads, going back, feed readers and other devices don't ask Pinterest again.
 - **Image placeholders**: real alt text and each pin's dominant color while images load.
-- **Error pages** that say what happened: Pinterest rate-limiting the instance, Pinterest errors, no results, unknown pages.
+- **Error pages** that say what happened: Pinterest rate-limiting the instance, Pinterest errors, pins that don't exist, no results, unknown pages.
 - A favicon.
 
 ### Bug fixes
@@ -149,7 +152,7 @@ The Content-Security-Policy allows only the instance's own script files, never i
 
 ## Pinterest account (optional)
 
-Without an account, Pinterest serves some of its pages only in part. A frontend that works in parts isn't the goal, so an instance can give Pinata a throwaway account. It's used only where a visitor can't go on: boards, and the next pages of searches and of related pins. Pins, profiles, and the first page of a search and of a pin's related pins stay logged out, so Pinterest sees a search tied to the account only from its second page.
+Without an account, Pinterest serves some of its pages only in part. A frontend that works in parts isn't the goal, so an instance can give Pinata a throwaway account. It's used only where a visitor can't go on: boards, and the next pages of searches and of related pins (and in the visitor's place while Pinterest refuses it, below). Pins, profiles, and the first page of a search and of a pin's related pins stay logged out, so Pinterest sees a search tied to the account only from its second page.
 
 Measured on a 460-pin board: 24 pins logged out, 411 with an account. Board pins then come with their Pinterest ID, so their pin pages also get "More like this".
 
@@ -163,7 +166,7 @@ What it costs: the boards, and the next pages of searches and related pins, open
 
 ## Privacy
 
-Pinterest only talks to the server running Pinata. That server does see the searches and pins requested through it, like any proxy: use an instance you trust, or host your own. Pinata doesn't log requests (only startup messages, failures talking to Pinterest and cache hit counts); bookmarks are encrypted with the instance's key and kept in your browser. Without the disk cache it writes nothing to disk. With it, the server keeps images it has served, and for a short while the search pages and pins it fetched; file names are hashes, so they don't show what was searched, but the cached pages themselves contain the results. With the optional account, Pinterest sees the boards, and the next pages of searches and related pins, opened through the instance tied to that account. The instance also asks crawlers to stay away (`robots.txt`): every page they followed would be a request to Pinterest, counting toward the rate limit that blocks the instance for everyone.
+Pinterest only talks to the server running Pinata. That server does see the searches and pins requested through it, like any proxy: use an instance you trust, or host your own. Pinata doesn't log requests (only startup messages, failures talking to Pinterest, when the account starts or stops standing in for the visitor, and cache hit counts), and neither does the sidecar unless `LOG_TIMING=1`, which logs one line per request without what was asked for; bookmarks are encrypted with the instance's key and kept in your browser. Without the disk cache it writes nothing to disk. With it, the server keeps images it has served, and for a short while the search pages and pins it fetched; file names are hashes, so they don't show what was searched, but the cached pages themselves contain the results. With the optional account, Pinterest sees the boards, and the next pages of searches and related pins, opened through the instance tied to that account. The instance also asks crawlers to stay away (`robots.txt`): every page they followed would be a request to Pinterest, counting toward the rate limit that blocks the instance for everyone.
 
 ## License
 
