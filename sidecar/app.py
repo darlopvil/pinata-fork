@@ -6,14 +6,23 @@ has. Pinata chooses every header and their order; the sidecar only changes how
 the connection looks.
 
 Protocol: POST /fetch with JSON {"url", "method", "headers": [[name, value],
-...], "body": base64}. Answer: JSON {"status", "headers": [[name, value], ...],
-"body": base64}, or {"error"} with HTTP 502. Headers travel as a list, so
-repeated ones (Set-Cookie) keep apart, and bodies as base64, byte for byte.
+...], "body": base64, "client"}. Answer: JSON {"status", "headers": [[name,
+value], ...], "body": base64}, or {"error"} with HTTP 502. Headers travel as a
+list, so repeated ones (Set-Cookie) keep apart, and bodies as base64, byte for
+byte.
+
+A browser keeps its connections to a site open and sends every request over
+them; it doesn't connect anew for each one. The sidecar does the same: each
+client Pinata names ("guest", "account": two browsers) keeps its own
+connections, which no other client's requests use. Cookies are Pinata's to
+send; the sidecar keeps none.
 """
 
 import base64
 import json
 import os
+import re
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -30,6 +39,12 @@ TIMEOUT = float(os.environ.get("TIMEOUT", "30"))
 PORT = int(os.environ.get("PORT", "35358"))
 MAX_REQUEST = 2 << 20  # Pinata's requests are small: query strings and form bodies
 
+# Connections each client keeps open at most, as sessions: a session carries
+# one request at a time, so concurrent requests of a client use several, as
+# a browser opens several connections to a host under load.
+MAX_SESSIONS = int(os.environ.get("MAX_SESSIONS", "4"))
+CLIENT_NAME = re.compile(r"[a-z]{1,16}")
+
 # The body is returned already decoded, so these no longer describe it.
 DROPPED_RESPONSE_HEADERS = {"content-encoding", "content-length", "transfer-encoding"}
 
@@ -43,10 +58,56 @@ def url_allowed(url):
     )
 
 
+class Pool:
+    """A client's sessions: idle ones are reused, newest first, so that a
+    client mostly talks over one connection, as a browser does."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.idle = []
+        self.count = 0
+        self.free = threading.Condition(self.lock)
+
+    def take(self):
+        with self.lock:
+            while not self.idle and self.count >= MAX_SESSIONS:
+                self.free.wait()
+            if self.idle:
+                return self.idle.pop()
+            self.count += 1
+        # Its own curl handle, whichever thread uses it: a thread-local one
+        # (the default) would connect anew from each request's thread.
+        return requests.Session(impersonate=IMPERSONATE, default_headers=False, use_thread_local_curl=False)
+
+    def give(self, session, broken):
+        with self.lock:
+            if broken:
+                self.count -= 1
+            else:
+                self.idle.append(session)
+            self.free.notify()
+        if broken:
+            session.close()
+
+
+POOLS = {}
+POOLS_LOCK = threading.Lock()
+
+
+def pool(client):
+    with POOLS_LOCK:
+        if client not in POOLS:
+            POOLS[client] = Pool()
+        return POOLS[client]
+
+
 def fetch(request):
     url = request.get("url") or ""
     if not url_allowed(url):
         raise ValueError("host not allowed")
+    client = request.get("client") or "default"
+    if not isinstance(client, str) or not CLIENT_NAME.fullmatch(client):
+        raise ValueError("bad client name")
 
     # Pinata chooses every header, in its order: without HTTPHEADER_ORDER,
     # curl-impersonate would put the ones its profile knows first.
@@ -62,18 +123,26 @@ def fetch(request):
             headers.append((name, value))
     body = base64.b64decode(request.get("body") or "")
 
-    response = requests.request(
-        request.get("method") or "GET",
-        url,
-        headers=headers,
-        data=body or None,
-        impersonate=IMPERSONATE,
-        default_headers=False,
-        accept_encoding=accept_encoding,
-        allow_redirects=False,  # Pinata reads Pinterest's redirects itself.
-        timeout=TIMEOUT,
-        curl_options={CurlOpt.HTTPHEADER_ORDER: ",".join(order)},
-    )
+    clients = pool(client)
+    session = clients.take()
+    broken = True
+    try:
+        # The session's options apply to its next request; it carries one
+        # at a time.
+        session.curl_options = {CurlOpt.HTTPHEADER_ORDER: ",".join(order)}
+        response = session.request(
+            request.get("method") or "GET",
+            url,
+            headers=headers,
+            data=body or None,
+            accept_encoding=accept_encoding,
+            allow_redirects=False,  # Pinata reads Pinterest's redirects itself.
+            timeout=TIMEOUT,
+            discard_cookies=True,  # cookies are Pinata's: the session keeps none
+        )
+        broken = False
+    finally:
+        clients.give(session, broken)
     return {
         "status": response.status_code,
         "headers": [

@@ -84,7 +84,7 @@ Requires Go 1.26 or newer. Pinata listens on port 8080.
 | `PINATA_CACHE_API_MB` | Size cap of the cache of search pages, profiles, boards and pins, in MB (default 64). |
 | `PINATA_HTTP_SIDECAR` | URL of the HTTP sidecar's `/fetch`, e.g. `http://pinata-sidecar:35358/fetch` (see HTTP sidecar). Empty: Pinata talks to Pinterest itself. |
 | `PINATA_ACCEPT_LANGUAGE` | The `Accept-Language` Pinata sends, as a Firefox in the instance's language would, e.g. `es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7` (default `en-US,en;q=0.9`). |
-| `PINATA_PINTEREST_SESSION`, `PINATA_PINTEREST_CSRF` | The `_pinterest_sess` and `csrftoken` cookies of an optional throwaway account, used for board pages only (see Pinterest account). Empty: no account. |
+| `PINATA_PINTEREST_SESSION`, `PINATA_PINTEREST_CSRF` | The `_pinterest_sess` and `csrftoken` cookies of an optional throwaway account, used for boards and for the next pages of searches and related pins (see Pinterest account). Empty: no account. |
 
 ### Monitoring
 
@@ -98,12 +98,14 @@ sidecar: ok
 ```
 
 - `account`: `none` without an account; `on` while it logs in; `off` once Pinterest stopped taking it (set new cookies and restart).
-- `pinterest`: `rate-limited` when Pinterest's latest answer to the instance was a 429, `ok` again as soon as it answers normally. It reflects real traffic, so a monitor that also opens a search now and then keeps it current.
+- `pinterest`: what Pinterest's latest answers said of the instance: `blocked` when the latest was a 403 (as when Pinterest stops serving an address), `rate-limited` when it was a 429, `flagged-as-bot` when Pinterest's latest page or answer took the instance for a bot (every one says so, in `client_context.is_bot`), and `ok` otherwise. It reflects real traffic, so a monitor that also opens a search now and then keeps it current.
 - `sidecar`: `none` without the HTTP sidecar; `ok` while its latest request worked; `failing` when it didn't answer or couldn't reach Pinterest.
 
 ### HTTP sidecar (recommended)
 
 On its own, Pinata talks to Pinterest with Go's TLS handshake over HTTP/1.1, which no browser has, whatever User-Agent it sends. Pinterest can tell, and it has stopped serving instances' addresses without an account after weeks of requests like that. `sidecar/` is a small service built on [curl_cffi](https://github.com/lexiforest/curl_cffi) that sends the same requests, with the headers Pinata chooses and in its order, using Firefox's TLS and HTTP/2 fingerprint, and asks for compressed responses as the browser does. Every request to Pinterest's own hosts goes through it (its API and its short links, with an account or without); images and videos still come from the CDN directly. It only fetches `https://*.pinterest.com` (`ALLOWED_HOSTS`), so it can't be used as an open proxy, and it publishes no port.
+
+Like a browser, it keeps its connections to Pinterest open and sends the next requests over them, instead of connecting anew for each one (a TLS handshake each time, slower, and unlike any browser). The logged-out visitor and the account are kept apart, as two browsers: each has its own connections (up to `MAX_SESSIONS`, 4 by default, when requests come at once), and the sidecar keeps no cookies: Pinata sends each browser's own.
 
 `compose.example.yml` includes it and turns it on with `PINATA_HTTP_SIDECAR=http://pinata-sidecar:35358/fetch`. Whatever goes out through the sidecar leaves from the sidecar's network, not Pinata's.
 
@@ -131,7 +133,7 @@ A logged-out visitor can't move around Pinterest: a sign-in dialog covers every 
 - Cookies come and go as in a browser: Pinterest's responses set them (`csrftoken`, `_pinterest_sess`, `_routing_id`...) and every request carries those for its host. Without them, Pinata first loads Pinterest's home page, as a visit would.
 - Pinterest answers `www.pinterest.com` with a redirect to the country's domain (`es.pinterest.com` from Spain); Pinata follows it once and then goes there directly.
 
-The next pages of a search, of a board, of a profile's pins and of related pins are still asked for logged out, which no logged-out browser can do.
+A visitor gets no further than that: a sign-in dialog covers the rest. With the optional account (below), Pinata goes on as a logged-in user does, without page loads: the next pages of a search (from the visitor's bookmark: measured to work) and of related pins, and boards, with the web app's options and the headers measured logged in. Like any browser's, the account's session starts with a page load: the home page, when it has no cookies from one (they last a day). Without one, those next pages are still asked for logged out, which no logged-out browser can do, and so are a profile's next pins, which logged-in profiles don't show.
 
 ## JavaScript
 
@@ -139,7 +141,7 @@ Pinata serves no JavaScript, except on pin pages with an idea pin video: Pintere
 
 ## Pinterest account (optional)
 
-Without an account, Pinterest serves some of its pages only in part. A frontend that works in parts isn't the goal, so an instance can give Pinata a throwaway account. Like JavaScript, it's used only where nothing else works, and as little as possible: today, for board pages only. Searches, pins, profiles and related pins stay logged out, so Pinterest never sees searches tied to the account.
+Without an account, Pinterest serves some of its pages only in part. A frontend that works in parts isn't the goal, so an instance can give Pinata a throwaway account. It's used only where a visitor can't go on: boards, and the next pages of searches and of related pins. Pins, profiles, and the first page of a search and of a pin's related pins stay logged out, so Pinterest sees a search tied to the account only from its second page.
 
 Measured on a 460-pin board: 24 pins logged out, 411 with an account. Board pins then come with their Pinterest ID, so their pin pages also get "More like this".
 
@@ -147,11 +149,11 @@ Measured on a 460-pin board: 24 pins logged out, 411 with an account. Board pins
 - Set them as `PINATA_PINTEREST_SESSION` and `PINATA_PINTEREST_CSRF`, in an env file only the instance can read.
 - If the session stops working (it expired, or Pinterest banned the account), Pinata goes on logged out and logs it once: set new cookies and restart.
 
-What it costs: the boards opened through the instance are tied to that account, and Pinterest may ban it.
+What it costs: the boards, and the next pages of searches and related pins, opened through the instance are tied to that account, and Pinterest may ban it.
 
 ## Privacy
 
-Pinterest only talks to the server running Pinata. That server does see the searches and pins requested through it, like any proxy: use an instance you trust, or host your own. Pinata doesn't log requests (only startup messages, failures talking to Pinterest and cache hit counts); bookmarks are encrypted with the instance's key and kept in your browser. Without the disk cache it writes nothing to disk. With it, the server keeps images it has served, and for a short while the search pages and pins it fetched; file names are hashes, so they don't show what was searched, but the cached pages themselves contain the results. With the optional account, Pinterest sees the boards opened through the instance tied to that account. The instance also asks crawlers to stay away (`robots.txt`): every page they followed would be a request to Pinterest, counting toward the rate limit that blocks the instance for everyone.
+Pinterest only talks to the server running Pinata. That server does see the searches and pins requested through it, like any proxy: use an instance you trust, or host your own. Pinata doesn't log requests (only startup messages, failures talking to Pinterest and cache hit counts); bookmarks are encrypted with the instance's key and kept in your browser. Without the disk cache it writes nothing to disk. With it, the server keeps images it has served, and for a short while the search pages and pins it fetched; file names are hashes, so they don't show what was searched, but the cached pages themselves contain the results. With the optional account, Pinterest sees the boards, and the next pages of searches and related pins, opened through the instance tied to that account. The instance also asks crawlers to stay away (`robots.txt`): every page they followed would be a request to Pinterest, counting toward the rate limit that blocks the instance for everyone.
 
 ## License
 
