@@ -1,12 +1,12 @@
 # Pinata (fork)
 
-A light frontend for Pinterest, with no JavaScript save for idea pin videos: search, open pins, profiles and boards, follow them by RSS and save bookmarks, all without loading anything from Pinterest in your browser.
+A light frontend for Pinterest, with JavaScript only for idea pin videos and for loading more pins as you scroll (everything works without it): search, open pins, profiles and boards, follow them by RSS and save bookmarks, all without loading anything from Pinterest in your browser.
 
 This is darlopvil's fork of [Pinata by gigirassy](https://codeberg.org/gigirassy/pinata), with its own features and fixes, listed below. Issues and suggestions are welcome in this repository.
 
 ## What it does
 
-- **No JavaScript (one exception, below), no database.** A single Go binary in a Docker image of a few megabytes; settings and bookmarks live in the browser, in an encrypted cookie.
+- **No JavaScript needed (two small exceptions, below, both optional), no database.** A single Go binary in a Docker image of a few megabytes; settings and bookmarks live in the browser, in an encrypted cookie.
 - **Pinterest never sees the browser.** The server fetches searches, pins and images; pages load nothing from other sites.
 - Search, pin pages, profiles and boards, videos, RSS feeds, bookmarks, reverse image search and an optional [image proxy backend](https://codeberg.org/gigirassy/image-proxy) to recompress images.
 
@@ -23,6 +23,7 @@ This is darlopvil's fork of [Pinata by gigirassy](https://codeberg.org/gigirassy
 - **Settings page** behind a gear icon on every page: accent color, image size, reverse search engine, Animate GIFs, and bookmark export and import. Saving goes back to the page you came from.
 - **Reverse image search** with Yandex (default), Google Lens, Bing, SauceNAO or TinEye, instead of TinEye only.
 - **Video pins play** on their pin page, through the instance, with nothing downloaded until you press play and nothing playing by itself. Search results only mark them with a ▶ badge, so they stay as fast as before. Regular video pins play as MP4 with no JavaScript; idea pins only exist as HLS with separate audio, so they play through hls.js (see below).
+- **More pins as you scroll** in searches, boards, related pins and profile pins: when "Next page" comes near, the next page loads by itself below, as on Pinterest. Without JavaScript it stays a link.
 - **Animated GIFs** in search results, or still images if you prefer (Animate GIFs: never).
 - **Downloaded images are named after the pin**, instead of `image_proxy`, and pin pages have a **Download** button next to "Full size".
 - **Lighter thumbnails**, resized from Pinterest's own JPEG variants instead of the full originals: on 10 test results, 148 KB instead of 20.1 MB with GIFs shown still.
@@ -137,7 +138,12 @@ A visitor gets no further than that: a sign-in dialog covers the rest. With the 
 
 ## JavaScript
 
-Pinata serves no JavaScript, except on pin pages with an idea pin video: Pinterest keeps those only as HLS with the audio in a separate stream, which browsers can't play from a plain `<video>`. Those pages load [hls.js](https://github.com/video-dev/hls.js) (Apache-2.0, `static/hls.min.js`, version 1.7.3 from npm) and a short script of Pinata's (`static/video.js`, Apache-2.0), both served by the instance and labelled for GNU LibreJS. The Content-Security-Policy allows scripts on those pages only. With JavaScript off, the video shows its poster and a note.
+Everything in Pinata works without JavaScript. Two short scripts make some pages better, both served by the instance and labelled for GNU LibreJS:
+
+- **Idea pin videos.** Pinterest keeps those only as HLS with the audio in a separate stream, which browsers can't play from a plain `<video>`. Their pin pages load [hls.js](https://github.com/video-dev/hls.js) (Apache-2.0, `static/hls.min.js`, version 1.7.3 from npm) and a script of Pinata's (`static/video.js`, Apache-2.0). With JavaScript off, the video shows its poster and a note.
+- **More pins as you scroll** (`static/scroll.js`, ISC). Under a grid of pins with a "Next page" link, it fetches that page from the instance when the link comes within a screen and a half, and adds its pins below, as a grid of their own (in the same grid, every pin would move as its columns rebalance). Pinterest gets the same requests as from clicking the link, and only when you get near it: each of its answers takes up to a second (measured), and this way most of that wait passes while you're still looking at the pins above. If a page fails, the link is left for you to follow. A profile's boards keep their link.
+
+The Content-Security-Policy allows only the instance's own script files, never inline scripts, and lets them ask the instance only.
 
 ## Pinterest account (optional)
 

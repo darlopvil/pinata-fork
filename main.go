@@ -2441,7 +2441,7 @@ func profilePinsNext(user, bm string) string {
 	if bm == "" || len(bm) > 2048 {
 		return ""
 	}
-	return `<div class="pagination"><a href="/` + user + `/_saved/?bookmark=` + html.EscapeString(url.QueryEscape(bm)) + `">Next page</a></div>`
+	return feedNextLink("/" + user + "/_saved/?bookmark=" + url.QueryEscape(bm))
 }
 
 // profilePinsPage serves /<user>/_saved/?bookmark=..., the next pages of a
@@ -2613,7 +2613,7 @@ func boardPage(w http.ResponseWriter, r *http.Request, user, slug string) {
 	total := before + shown
 	switch {
 	case next != "":
-		_, _ = io.WriteString(w, `<div class="pagination"><a href="`+html.EscapeString(boardURL+"?bookmark="+url.QueryEscape(next)+"&n="+strconv.Itoa(total))+`">Next page</a></div>`)
+		_, _ = io.WriteString(w, feedNextLink(boardURL+"?bookmark="+url.QueryEscape(next)+"&n="+strconv.Itoa(total)))
 	case total == 0:
 		_, _ = io.WriteString(w, `<p style="color:var(--muted);">This board has no pins Pinterest shows`+without+`.</p>`)
 	case total < bd.PinCount:
@@ -2698,11 +2698,13 @@ func (e *errorPageWriter) Write(b []byte) (int, error) {
 // securityHeaders locks every response down. Pinata embeds nothing from
 // other sites and serves all its images and videos itself, so the policy can
 // be strict: inline styles are the only exception. Frames are allowed from
-// the instance itself only, for the save button frames. Scripts are allowed
-// only on pin pages with an idea pin video (cspVideoJS).
+// the instance itself only, for the save button frames. Scripts come only
+// from the instance's own files (static/), never inline, and may only ask
+// the instance itself for anything: scroll.js loads a feed's next page,
+// and pin pages with an idea pin video play it (cspVideoJS).
 const (
 	cspBase = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-src 'self'; frame-ancestors 'self'; base-uri 'none'"
-	csp     = cspBase + "; media-src 'self'"
+	csp     = cspBase + "; media-src 'self'; script-src 'self'; connect-src 'self'"
 	// cspVideoJS is for pin pages that play an idea pin video with hls.js:
 	// its own scripts, playlist and segment requests to the instance, and
 	// the blob: URL of the media source it feeds the <video>.
@@ -2960,7 +2962,7 @@ func renderSearchResults(w http.ResponseWriter, r *http.Request, q string, body 
 			tk2, err := dec.Token()
 			if err == nil {
 				if s, ok := tk2.(string); ok {
-					nextBookmark = s
+					nextBookmark = endBookmark(s)
 				}
 			}
 		case "is_bot": // the client context's (see noteBot)
@@ -2980,7 +2982,7 @@ func renderSearchResults(w http.ResponseWriter, r *http.Request, q string, body 
 	}
 	if nextBookmark != "" {
 		next := "/search?q=" + url.QueryEscape(q) + "&bookmark=" + url.QueryEscape(nextBookmark)
-		_, _ = io.WriteString(w, `<div class="pagination"><a href="`+html.EscapeString(next)+`">Next page</a></div>`)
+		_, _ = io.WriteString(w, feedNextLink(next))
 	}
 	_, _ = io.WriteString(w, footerHTML)
 	return complete && shown > 0
@@ -3645,6 +3647,13 @@ func feedCards(r *http.Request, items []json.RawMessage) (string, int) {
 	return b.String(), shown
 }
 
+// feedNextLink is the "Next page" link under a grid of pins, which scroll.js
+// follows by itself as the reader scrolls toward it. Without JavaScript it
+// stays a link.
+func feedNextLink(href string) string {
+	return `<div class="pagination"><a href="` + html.EscapeString(href) + `">Next page</a></div><script src="` + scrollJSPath + `" defer></script>`
+}
+
 // relatedNextLink links to the next page of related pins after a page whose
 // bookmark is bm. The account, when there is one, asks for them as a user
 // does (RelatedModulesResource), from its own first page: a visitor's
@@ -3659,7 +3668,7 @@ func relatedNextLink(id, bm string, fromGuest bool) string {
 	case bm == "" || len(bm) > 2000:
 		return ""
 	}
-	return `<div class="pagination"><a href="` + html.EscapeString(href) + `">Next page</a></div>`
+	return feedNextLink(href)
 }
 
 // relatedModules fetches a page of the pins Pinterest relates to pin id, as
@@ -3847,6 +3856,9 @@ var hlsJSRaw []byte
 //go:embed static/video.js
 var videoJS []byte
 
+//go:embed static/scroll.js
+var scrollJS []byte
+
 // hlsJS is hls.js labelled for GNU LibreJS (its license is Apache-2.0), and
 // without the source map comment, whose file isn't shipped.
 var hlsJS = func() []byte {
@@ -3856,7 +3868,7 @@ var hlsJS = func() []byte {
 
 // Script paths carry a hash of their content, so browsers can keep them
 // for good and still get a new version as soon as it changes.
-var hlsJSPath, videoJSPath = scriptPath("hls", hlsJS), scriptPath("video", videoJS)
+var hlsJSPath, videoJSPath, scrollJSPath = scriptPath("hls", hlsJS), scriptPath("video", videoJS), scriptPath("scroll", scrollJS)
 
 func scriptPath(name string, body []byte) string {
 	sum := sha256.Sum256(body)
@@ -4696,6 +4708,7 @@ func main() {
 	mux.HandleFunc("GET /video/{kind}/{rest...}", videoProxyHandler)
 	mux.HandleFunc("GET "+hlsJSPath, scriptHandler(hlsJS))
 	mux.HandleFunc("GET "+videoJSPath, scriptHandler(videoJS))
+	mux.HandleFunc("GET "+scrollJSPath, scriptHandler(scrollJS))
 	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/favicon.svg", http.StatusMovedPermanently)
 	})
