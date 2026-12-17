@@ -2,8 +2,8 @@
 
 Sends Pinata's requests to Pinterest with a browser's TLS and HTTP/2
 fingerprint (curl_cffi / curl-impersonate) instead of Go's, which no browser
-has. Pinata chooses every header; the sidecar only changes how the
-connection looks.
+has. Pinata chooses every header and their order; the sidecar only changes how
+the connection looks.
 
 Protocol: POST /fetch with JSON {"url", "method", "headers": [[name, value],
 ...], "body": base64}. Answer: JSON {"status", "headers": [[name, value], ...],
@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
 from curl_cffi import requests
+from curl_cffi.const import CurlOpt
 
 IMPERSONATE = os.environ.get("IMPERSONATE", "firefox160")
 ALLOWED_HOSTS = [
@@ -47,11 +48,14 @@ def fetch(request):
     if not url_allowed(url):
         raise ValueError("host not allowed")
 
-    # Pinata chooses every header, in its order. accept-encoding goes through
-    # curl so that it can decode what it asks for.
+    # Pinata chooses every header, in its order: without HTTPHEADER_ORDER,
+    # curl-impersonate would put the ones its profile knows first.
+    # accept-encoding goes through curl so that it can decode what it asks for.
     accept_encoding = None
     headers = []
+    order = ["host"]
     for name, value in request.get("headers") or []:
+        order.append(name.lower())
         if name.lower() == "accept-encoding":
             accept_encoding = value
         else:
@@ -68,6 +72,7 @@ def fetch(request):
         accept_encoding=accept_encoding,
         allow_redirects=False,  # Pinata reads Pinterest's redirects itself.
         timeout=TIMEOUT,
+        curl_options={CurlOpt.HTTPHEADER_ORDER: ",".join(order)},
     )
     return {
         "status": response.status_code,

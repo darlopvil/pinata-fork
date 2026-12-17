@@ -28,6 +28,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"path"
@@ -77,6 +78,19 @@ var (
 	sidecarClient = &http.Client{Transport: &http.Transport{MaxIdleConns: 4, IdleConnTimeout: 60 * time.Second}}
 )
 
+// firefoxHeaderOrder is the order Firefox 162 sends request headers in, page
+// loads and the web app's API requests alike (measured in its network panel,
+// December 2026), in Go's canonical spelling; HTTP/2 sends them lowercase.
+var firefoxHeaderOrder = []string{
+	"User-Agent", "Accept", "Accept-Language", "Accept-Encoding", "Referer",
+	"X-Requested-With", "X-App-Version", "Content-Type", "X-Csrftoken",
+	"X-Pinterest-Appstate", "X-Pinterest-Source-Url", "X-Pinterest-Pws-Handler",
+	"Screen-Dpr", "X-B3-Traceid", "X-B3-Spanid", "X-B3-Parentspanid", "X-B3-Flags",
+	"X-Pinterest-Platform-Bid", "X-Pinterest-Accept-Early-Head", "Content-Length",
+	"Origin", "Cookie", "Upgrade-Insecure-Requests", "Sec-Fetch-Dest",
+	"Sec-Fetch-Mode", "Sec-Fetch-Site", "Sec-Fetch-User", "Priority", "Te",
+}
+
 // viaSidecar sends requests to Pinterest's hosts through the sidecar, when
 // there is one, and everything else as before.
 type viaSidecar struct{ http.RoundTripper }
@@ -94,24 +108,36 @@ func (t viaSidecar) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		body = b
 	}
-	// The sidecar sends the headers in this order: the browser's first, then
-	// the request's own, sorted so that every request has the same shape.
+	// The sidecar sends the headers in the order given: Firefox's, then any
+	// others sorted. Content-Length goes in its place too, or curl would add
+	// it at the end.
+	rh := req.Header.Clone()
+	if rh.Get("User-Agent") == "" {
+		rh.Set("User-Agent", browserUserAgent)
+	}
+	if rh.Get("Accept-Encoding") == "" {
+		rh.Set("Accept-Encoding", "gzip, deflate, br, zstd")
+	}
+	if len(body) > 0 {
+		rh.Set("Content-Length", strconv.Itoa(len(body)))
+	}
 	var headers [][2]string
-	if req.Header.Get("User-Agent") == "" {
-		headers = append(headers, [2]string{"User-Agent", browserUserAgent})
+	add := func(name string) {
+		for _, v := range rh[name] {
+			headers = append(headers, [2]string{name, v})
+		}
+		delete(rh, name)
 	}
-	if req.Header.Get("Accept-Encoding") == "" {
-		headers = append(headers, [2]string{"Accept-Encoding", "gzip, deflate, br, zstd"})
+	for _, name := range firefoxHeaderOrder {
+		add(name)
 	}
-	names := make([]string, 0, len(req.Header))
-	for name := range req.Header {
+	names := make([]string, 0, len(rh))
+	for name := range rh {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		for _, v := range req.Header[name] {
-			headers = append(headers, [2]string{name, v})
-		}
+		add(name)
 	}
 	payload, err := json.Marshal(map[string]any{"url": req.URL.String(), "method": req.Method, "headers": headers, "body": base64.StdEncoding.EncodeToString(body)})
 	if err != nil {
@@ -159,6 +185,374 @@ func (t viaSidecar) RoundTrip(req *http.Request) (*http.Response, error) {
 	}, nil
 }
 
+// ---------- a logged-out browser ----------
+// A logged-out visitor can't move around Pinterest: a sign-in dialog covers
+// every page, so each page a visitor sees is a page load. Pinterest renders
+// the pin, board or profile into the HTML, with the responses of its own
+// resources (PinResource, BoardResource...) in a JSON script, and the page
+// itself asks for little more: a search's results, the first related pins, a
+// profile's next boards. Pinata does the same, as measured in Firefox 162
+// (December 2026): it loads the page with Firefox's headers, reads the data
+// from it, and makes only the requests the page makes, with the options,
+// headers and cookies Firefox sends. Cookies come and go as in a browser: the
+// responses set them and every request carries them.
+
+var (
+	guestJar, _ = cookiejar.New(nil)
+	// guestHost is where Pinterest sends this instance: it answers
+	// www.pinterest.com with a redirect to the country's domain
+	// (es.pinterest.com from Spain), as it does browsers.
+	guestHost atomic.Value // string
+	// webAppVersion is the version of Pinterest's web app: its pages send it
+	// as "pinterest-version", and the app's requests as "x-app-version".
+	webAppVersion atomic.Value // string
+	// acceptLanguage is the Accept-Language of a Firefox in the instance's
+	// language (PINATA_ACCEPT_LANGUAGE).
+	acceptLanguage = "en-US,en;q=0.9"
+	// pageClient follows no redirects: Pinata follows Pinterest's itself, with
+	// the cookies each host gets.
+	pageClient = &http.Client{
+		Timeout:       httpClient.Timeout,
+		Transport:     httpClient.Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	guestStart sync.Mutex // one home page load at a time
+)
+
+func pinterestOrigin() string {
+	if h, _ := guestHost.Load().(string); h != "" {
+		return "https://" + h
+	}
+	return "https://www.pinterest.com"
+}
+
+// guestCookies is the Cookie header a browser would send to u.
+func guestCookies(u *url.URL) string {
+	var b strings.Builder
+	for _, c := range guestJar.Cookies(u) {
+		if b.Len() > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(c.String())
+	}
+	return b.String()
+}
+
+// guestCookie is the value of the cookie name that u gets, or "".
+func guestCookie(u *url.URL, name string) string {
+	for _, c := range guestJar.Cookies(u) {
+		if c.Name == name {
+			return c.Value
+		}
+	}
+	return ""
+}
+
+// keepResponse takes from a logged-out response what a browser keeps: its
+// cookies and the web app's version.
+func keepResponse(resp *http.Response) {
+	guestJar.SetCookies(resp.Request.URL, resp.Cookies())
+	if v := resp.Header.Get("Pinterest-Version"); isAppVersion(v) {
+		webAppVersion.Store(v)
+	}
+}
+
+func isAppVersion(s string) bool {
+	if s == "" || len(s) > 40 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// isLanguageList reports whether s can be an Accept-Language value.
+func isLanguageList(s string) bool {
+	if s == "" || len(s) > 200 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-,;.= *", c)) {
+			return false
+		}
+	}
+	return true
+}
+
+// loadPage loads a Pinterest page as a logged-out Firefox does and returns
+// its status and HTML. It follows Pinterest's redirects between its own
+// hosts; the one from www.pinterest.com to the country's domain sets
+// guestHost, so later loads go there directly.
+func loadPage(ctx context.Context, pagePath string) (int, []byte, error) {
+	u, err := url.Parse(pinterestOrigin() + pagePath)
+	if err != nil {
+		return 0, nil, err
+	}
+	for hop := 0; ; hop++ {
+		req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
+		if err != nil {
+			return 0, nil, err
+		}
+		setPageHeaders(req, hop == 0)
+		resp, err := pageClient.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		keepResponse(resp)
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			loc, lerr := resp.Location()
+			resp.Body.Close()
+			if lerr != nil || loc.Scheme != "https" || !isPinterestHost(loc.Hostname()) || hop >= 3 {
+				return 0, nil, fmt.Errorf("unexpected redirect (HTTP %d)", resp.StatusCode)
+			}
+			if loc.Host != u.Host && loc.EscapedPath() == u.EscapedPath() {
+				guestHost.Store(loc.Host)
+			}
+			u = loc
+			continue
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		return resp.StatusCode, b, err
+	}
+}
+
+// setPageHeaders gives req the headers of a page load typed or opened in
+// Firefox. TE was measured on a load's first request, not after a redirect.
+func setPageHeaders(req *http.Request, first bool) {
+	h := req.Header
+	h.Set("User-Agent", browserUserAgent)
+	h.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	h.Set("Accept-Language", acceptLanguage)
+	if c := guestCookies(req.URL); c != "" {
+		h.Set("Cookie", c)
+	}
+	h.Set("Upgrade-Insecure-Requests", "1")
+	h.Set("Sec-Fetch-Dest", "document")
+	h.Set("Sec-Fetch-Mode", "navigate")
+	h.Set("Sec-Fetch-Site", "none")
+	h.Set("Sec-Fetch-User", "?1")
+	h.Set("Priority", "u=0, i")
+	if first {
+		h.Set("TE", "trailers")
+	}
+}
+
+// ensureGuest gives Pinata a logged-out session before an API request, which
+// in a browser always follows a page load: without the cookies a page load
+// sets (csrftoken for a year, _routing_id for a day), it loads the home page.
+func ensureGuest(ctx context.Context) error {
+	guestStart.Lock()
+	defer guestStart.Unlock()
+	u, _ := url.Parse(pinterestOrigin() + "/")
+	if guestCookie(u, "csrftoken") != "" && guestCookie(u, "_routing_id") != "" {
+		return nil
+	}
+	status, _, err := loadPage(ctx, "/")
+	if err == nil && status != http.StatusOK {
+		err = fmt.Errorf("home page: HTTP %d", status)
+	}
+	return err
+}
+
+// guestAPI makes one of the web app's API requests as Firefox does on a
+// logged-out page whose path is sourceURL: a GET with source_url, data and a
+// timestamp in the query, or a POST with source_url and data as a form. If
+// Pinterest moves the instance to another country's domain (its exit changed
+// country), it follows once, as the next page load would.
+func guestAPI(ctx context.Context, method, resource, handler, sourceURL string, options jsonObject) (*http.Response, error) {
+	if err := ensureGuest(ctx); err != nil {
+		return nil, err
+	}
+	resp, err := guestAPIOnce(ctx, method, resource, handler, sourceURL, options)
+	if err != nil || resp.StatusCode < 300 || resp.StatusCode > 399 {
+		return resp, err
+	}
+	loc, lerr := resp.Location()
+	if lerr != nil || loc.Scheme != "https" || !isPinterestHost(loc.Hostname()) || loc.Host == resp.Request.URL.Host || loc.Path != resp.Request.URL.Path {
+		return resp, nil // shown as Pinterest's error
+	}
+	resp.Body.Close()
+	guestHost.Store(loc.Host)
+	return guestAPIOnce(ctx, method, resource, handler, sourceURL, options)
+}
+
+func guestAPIOnce(ctx context.Context, method, resource, handler, sourceURL string, options jsonObject) (*http.Response, error) {
+	origin := pinterestOrigin()
+	data := jsonText(jsonObject{{"options", options}, {"context", jsonObject{}}})
+	form := "source_url=" + jsParam(sourceURL) + "&data=" + jsParam(data)
+	endpoint := origin + "/resource/" + resource + "/get/"
+	var req *http.Request
+	var err error
+	if method == "POST" {
+		req, err = http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(form))
+	} else {
+		req, err = http.NewRequestWithContext(ctx, "GET", endpoint+"?"+form+"&_="+strconv.FormatInt(time.Now().UnixMilli(), 10), nil)
+	}
+	if err != nil {
+		return nil, err
+	}
+	h := req.Header
+	h.Set("User-Agent", browserUserAgent)
+	h.Set("Accept", "application/json, text/javascript, */*, q=0.01") // sic
+	h.Set("Accept-Language", acceptLanguage)
+	h.Set("Referer", origin+"/") // the site's referrer policy is "origin"
+	h.Set("X-Requested-With", "XMLHttpRequest")
+	if v, _ := webAppVersion.Load().(string); v != "" {
+		h.Set("X-App-Version", v)
+	}
+	if method == "POST" {
+		h.Set("Content-Type", "application/x-www-form-urlencoded")
+		h.Set("X-Csrftoken", guestCookie(req.URL, "csrftoken"))
+		h.Set("Origin", origin)
+	}
+	h.Set("X-Pinterest-Appstate", "active")
+	h.Set("X-Pinterest-Source-Url", sourceURL)
+	h.Set("X-Pinterest-Pws-Handler", handler)
+	h.Set("Screen-Dpr", "1")
+	trace := randomHex(8)
+	h.Set("X-B3-Traceid", trace)
+	h.Set("X-B3-Spanid", randomHex(8))
+	h.Set("X-B3-Parentspanid", trace)
+	h.Set("X-B3-Flags", "0")
+	if bid := guestCookie(req.URL, "_b"); bid != "" {
+		h.Set("X-Pinterest-Platform-Bid", bid) // sent with the cookie, measured
+	}
+	h.Set("X-Pinterest-Accept-Early-Head", "1")
+	if c := guestCookies(req.URL); c != "" {
+		h.Set("Cookie", c)
+	}
+	h.Set("Sec-Fetch-Dest", "empty")
+	h.Set("Sec-Fetch-Mode", "cors")
+	h.Set("Sec-Fetch-Site", "same-origin")
+	h.Set("TE", "trailers")
+	resp, err := pageClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	keepResponse(resp)
+	return resp, nil
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// jsParam encodes s as the web app (jQuery) does in a query or a form:
+// encodeURIComponent, with "+" for spaces.
+func jsParam(s string) string {
+	return jsUnescaped.Replace(url.QueryEscape(s))
+}
+
+// jsUnescaped are the characters encodeURIComponent leaves as they are and
+// url.QueryEscape doesn't.
+var jsUnescaped = strings.NewReplacer("%21", "!", "%27", "'", "%28", "(", "%29", ")", "%2A", "*")
+
+// jsURIComponent is JavaScript's encodeURIComponent.
+func jsURIComponent(s string) string {
+	return strings.ReplaceAll(jsParam(s), "+", "%20")
+}
+
+// jsonObject is a JSON object that keeps its keys in the order given: the
+// web app's requests carry their options in a fixed order.
+type jsonObject []jsonField
+
+type jsonField struct {
+	Key   string
+	Value any
+}
+
+func (o jsonObject) MarshalJSON() ([]byte, error) {
+	var b bytes.Buffer
+	b.WriteByte('{')
+	for i, f := range o {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(jsonText(f.Key))
+		b.WriteByte(':')
+		b.WriteString(jsonText(f.Value))
+	}
+	b.WriteByte('}')
+	return b.Bytes(), nil
+}
+
+// jsonText is v as JSON.stringify writes it, without escaping <, > and &.
+func jsonText(v any) string {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return "null"
+	}
+	return strings.TrimSuffix(b.String(), "\n")
+}
+
+// pageResource is one of the resource responses a page carries.
+type pageResource struct {
+	Data         json.RawMessage `json:"data"`
+	NextBookmark string          `json:"nextBookmark"`
+}
+
+// pageResources reads the resource responses Pinterest renders into a page
+// (the JSON script __PWS_INITIAL_PROPS__), by resource name.
+func pageResources(page []byte) map[string][]pageResource {
+	const open = `<script id="__PWS_INITIAL_PROPS__" type="application/json">`
+	i := bytes.Index(page, []byte(open))
+	if i < 0 {
+		return nil
+	}
+	rest := page[i+len(open):]
+	j := bytes.Index(rest, []byte("</script>"))
+	if j < 0 {
+		return nil
+	}
+	var props struct {
+		InitialReduxState struct {
+			Resources map[string]map[string]pageResource `json:"resources"`
+		} `json:"initialReduxState"`
+	}
+	if json.Unmarshal(rest[:j], &props) != nil {
+		return nil
+	}
+	out := map[string][]pageResource{}
+	for name, entries := range props.InitialReduxState.Resources {
+		keys := make([]string, 0, len(entries))
+		for k := range entries {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			out[name] = append(out[name], entries[k])
+		}
+	}
+	return out
+}
+
+// endBookmark turns Pinterest's "-end-" (no more pages) into "".
+func endBookmark(bm string) string {
+	if bm == "-end-" {
+		return ""
+	}
+	return bm
+}
+
+// cached returns a cache entry's body and bookmark.
+func cached(key string) ([]byte, string, bool) {
+	e, ok := apiCache.open(key, searchTTL)
+	if !ok {
+		return nil, "", false
+	}
+	defer e.Close()
+	b, err := io.ReadAll(e.Body)
+	return b, e.Meta["bookmark"], err == nil
+}
+
 var copyBufPool = sync.Pool{
 	New: func() any {
 		b := make([]byte, 32*1024)
@@ -166,8 +560,6 @@ var copyBufPool = sync.Pool{
 	},
 }
 
-const pinterestSearchURL = "https://www.pinterest.com/resource/BaseSearchResource/get/"
-const pinterestPinURL = "https://www.pinterest.com/resource/PinResource/get/"
 const cookieName = "pinata_bm"
 
 // ---------- bookmarks types / config ----------
@@ -339,8 +731,8 @@ const (
 	// Measured on a search: page 1 and 2 were identical after 5 and 15
 	// minutes and had changed by 30 (16/18 and 21/25 images in common), so
 	// search pages live 15 minutes. A pin's fields were unchanged after an
-	// hour, the longest span measured. Page-2 bookmarks and csrftokens from a
-	// page 1 still worked after an hour, so a cached page 1 paginates fine.
+	// hour, the longest span measured. Page-2 bookmarks from a page 1 still
+	// worked after an hour, so a cached page 1 paginates fine.
 	searchTTL = 15 * time.Minute
 	pinTTL    = 1 * time.Hour
 )
@@ -658,6 +1050,14 @@ func init() {
 		}
 	}
 
+	if v := strings.TrimSpace(os.Getenv("PINATA_ACCEPT_LANGUAGE")); v != "" {
+		if isLanguageList(v) {
+			acceptLanguage = v
+		} else {
+			log.Println("PINATA_ACCEPT_LANGUAGE is not a language list; using " + acceptLanguage)
+		}
+	}
+
 	// PINATA_PINTEREST_SESSION and PINATA_PINTEREST_CSRF: the cookies of an
 	// optional throwaway account (see accountOn).
 	sess, csrf := strings.TrimSpace(os.Getenv("PINATA_PINTEREST_SESSION")), strings.TrimSpace(os.Getenv("PINATA_PINTEREST_CSRF"))
@@ -921,7 +1321,7 @@ func writeFeed(w http.ResponseWriter, r *http.Request, title, pagePath, desc str
 
 // renderSearchFeed is renderSearchResults for ?format=rss: the same response,
 // as a feed.
-func renderSearchFeed(w http.ResponseWriter, r *http.Request, q, csrftoken, newCsrf string, body io.Reader, copyBody *bytes.Buffer) bool {
+func renderSearchFeed(w http.ResponseWriter, r *http.Request, q string, body io.Reader, copyBody *bytes.Buffer) bool {
 	if copyBody != nil {
 		body = io.TeeReader(io.LimitReader(body, 8<<20), copyBody)
 	}
@@ -1560,12 +1960,13 @@ func shortLinkHandler(w http.ResponseWriter, r *http.Request) {
 		renderErrorPage(w, r, http.StatusInternalServerError, "Couldn't build the request to Pinterest.")
 		return
 	}
-	req.Header.Set("User-Agent", browserUserAgent)
+	setPageHeaders(req, true) // opening a short link is a page load
 	resp, err := shortLinkClient.Do(req)
 	if err != nil {
 		renderFetchError(w, r, "short link", err)
 		return
 	}
+	keepResponse(resp)
 	resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		renderUpstreamError(w, r, "short link", resp)
@@ -1611,8 +2012,8 @@ func isBoardSlug(s string) bool {
 
 // ---------- profiles and boards ----------
 
-// pinterestResourceBase is where Pinterest's resources (UserResource,
-// BoardsResource, BoardResource, BoardFeedResource) answer.
+// pinterestResourceBase is where the account's requests for Pinterest's
+// resources start (see accountHost).
 const pinterestResourceBase = "https://www.pinterest.com/resource/"
 
 // boardPageSize is how many pins a board page asks for. Measured logged out
@@ -1694,11 +2095,12 @@ func accountFailed() {
 	}
 }
 
-// pinterestResource fetches one Pinterest resource and returns its data and
-// pagination bookmark, from the API cache while fresh. On failure it has
-// already written the error page and returns ok == false; notFound, when
-// set, is the message for a resource that doesn't exist.
-func pinterestResource(w http.ResponseWriter, r *http.Request, what, resource, handler string, options map[string]any, cacheKey, notFound string, account bool) (json.RawMessage, string, bool) {
+// pinterestResource fetches one Pinterest resource, as the page at sourceURL
+// asks for it, and returns its data and pagination bookmark, from the API
+// cache while fresh. On failure it has already written the error page and
+// returns ok == false; notFound, when set, is the message for a resource
+// that doesn't exist.
+func pinterestResource(w http.ResponseWriter, r *http.Request, what, resource, handler, sourceURL string, options jsonObject, cacheKey, notFound string, account bool) (json.RawMessage, string, bool) {
 	if e, ok := apiCache.open(cacheKey, searchTTL); ok {
 		b, err := io.ReadAll(e.Body)
 		bm := e.Meta["bookmark"]
@@ -1708,42 +2110,39 @@ func pinterestResource(w http.ResponseWriter, r *http.Request, what, resource, h
 			return b, bm, true
 		}
 	}
-	params := map[string]any{"options": options}
-	if account {
-		params["context"] = map[string]any{} // as in the requests measured
-	}
-	data, _ := json.Marshal(params)
-	req, err := http.NewRequestWithContext(r.Context(), "GET", pinterestResourceBase+resource+"/get/?data="+url.QueryEscape(string(data)), nil)
-	if err != nil {
-		renderErrorPage(w, r, http.StatusInternalServerError, "Couldn't build the request to Pinterest.")
-		return nil, "", false
-	}
-	req.Header.Set("x-pinterest-pws-handler", handler)
-	if account {
+	var resp *http.Response
+	var err error
+	if !account {
+		resp, err = guestAPI(r.Context(), "GET", resource, handler, sourceURL, options)
+	} else {
+		data := jsonText(jsonObject{{"options", options}, {"context", jsonObject{}}})
+		var req *http.Request
+		req, err = http.NewRequestWithContext(r.Context(), "GET", pinterestResourceBase+resource+"/get/?data="+url.QueryEscape(data), nil)
+		if err != nil {
+			renderErrorPage(w, r, http.StatusInternalServerError, "Couldn't build the request to Pinterest.")
+			return nil, "", false
+		}
+		req.Header.Set("x-pinterest-pws-handler", handler)
 		req.Header.Set("User-Agent", browserUserAgent)
 		req.Header.Set("Cookie", "_pinterest_sess="+pinterestSession+"; csrftoken="+pinterestCSRF)
 		req.Header.Set("x-csrftoken", pinterestCSRF)
 		if h := accountHost.Load(); h != nil {
 			req.URL.Scheme, req.URL.Host, req.Host = h.Scheme, h.Host, h.Host
 		}
+		resp, err = accountClient.Do(req)
 	}
-	client := httpClient
-	if account {
-		client = accountClient
-	}
-	resp, err := client.Do(req)
 	if account && err == nil && resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		loc, lerr := resp.Location()
 		resp.Body.Close()
-		if lerr != nil || loc.Path != req.URL.Path || !isPinterestHost(loc.Hostname()) {
+		if lerr != nil || loc.Path != resp.Request.URL.Path || !isPinterestHost(loc.Hostname()) {
 			log.Printf("pinterest %s: unexpected redirect with the account", what)
 			renderErrorPage(w, r, http.StatusBadGateway, "Pinterest sent a response Pinata couldn't read.")
 			return nil, "", false
 		}
 		accountHost.Store(&url.URL{Scheme: loc.Scheme, Host: loc.Host})
-		req2 := req.Clone(r.Context())
+		req2 := resp.Request.Clone(r.Context())
 		req2.URL, req2.Host = loc, loc.Host
-		resp, err = client.Do(req2)
+		resp, err = accountClient.Do(req2)
 	}
 	if err != nil {
 		renderFetchError(w, r, what, err)
@@ -1857,32 +2256,64 @@ func profilePage(w http.ResponseWriter, r *http.Request, user string) {
 	if len(bookmark) > 2048 {
 		bookmark = ""
 	}
-	// The profile's pins load alongside it, on its first page.
-	var pinsSection chan string
-	if bookmark == "" {
-		pinsSection = make(chan string, 1)
-		go func() { pinsSection <- profilePinsSection(r, user) }()
-	}
-	raw, _, ok := pinterestResource(w, r, "profile", "UserResource", "www/[username].js",
-		map[string]any{"username": user, "field_set_key": "profile"}, "user\x00"+user, "This profile doesn't exist.", false)
-	if !ok {
-		return
+	// The profile's page carries the profile, its first boards and its first
+	// pins; it is loaded when the cache lacks what this page shows.
+	userKey, boardsKey, pinsKey := "user\x00"+user, "boards\x00"+user+"\x00", "userpins\x00"+user+"\x00"
+	rawUser, _, haveUser := cached(userKey)
+	rawBoards, next, haveBoards := cached(boardsKey)
+	rawPins, pinsNext, havePins := cached(pinsKey)
+	if !haveUser || bookmark == "" && (!haveBoards || !havePins) {
+		status, page, err := loadPage(r.Context(), "/"+user+"/")
+		if err != nil {
+			renderFetchError(w, r, "profile", err)
+			return
+		}
+		if status == http.StatusNotFound {
+			renderErrorPage(w, r, http.StatusNotFound, "This profile doesn't exist.")
+			return
+		}
+		if status != http.StatusOK {
+			renderUpstreamStatus(w, r, "profile", status, "")
+			return
+		}
+		res := pageResources(page)
+		if len(res["UserResource"]) == 0 {
+			pageUnreadable(w, r, "profile")
+			return
+		}
+		rawUser = res["UserResource"][0].Data
+		apiCache.put(userKey, nil, rawUser)
+		rawBoards, next, rawPins, pinsNext = []byte("[]"), "", []byte("[]"), ""
+		if b := res["BoardsFeedResource"]; len(b) > 0 && len(b[0].Data) > 0 {
+			rawBoards, next = b[0].Data, endBookmark(b[0].NextBookmark)
+			apiCache.put(boardsKey, map[string]string{"bookmark": next}, rawBoards)
+		}
+		if p := res["UserPinsResource"]; len(p) > 0 && len(p[0].Data) > 0 {
+			rawPins, pinsNext = p[0].Data, endBookmark(p[0].NextBookmark)
+			apiCache.put(pinsKey, map[string]string{"bookmark": pinsNext}, rawPins)
+		}
 	}
 	var u pinterestUser
-	if err := json.Unmarshal(raw, &u); err != nil {
-		renderErrorPage(w, r, http.StatusBadGateway, "Pinterest sent a response Pinata couldn't read.")
+	if err := json.Unmarshal(rawUser, &u); err != nil || u.Username == "" {
+		renderErrorPage(w, r, http.StatusNotFound, "This profile doesn't exist.")
 		return
 	}
-	opts := map[string]any{"username": user, "field_set_key": "profile_grid_item", "privacy_filter": "all", "sort": "last_pinned_to", "page_size": 25}
-	if bookmark != "" {
-		opts["bookmarks"] = []string{bookmark}
-	}
-	raw, next, ok := pinterestResource(w, r, "boards", "BoardsResource", "www/[username].js", opts, "boards\x00"+user+"\x00"+bookmark, "", false)
-	if !ok {
-		return
+	pins := ""
+	if bookmark == "" {
+		var items []json.RawMessage
+		_ = json.Unmarshal(rawPins, &items)
+		pins = profilePinsSection(r, user, items, pinsNext)
+	} else {
+		// The next boards, as the profile's page asks for them (measured).
+		opts := jsonObject{{"field_set_key", "profile_grid_item"}, {"filter_stories", false}, {"sort", "last_pinned_to"}, {"username", user}, {"bookmarks", []string{bookmark}}}
+		var ok bool
+		rawBoards, next, ok = pinterestResource(w, r, "boards", "BoardsFeedResource", "www/[username].js", "/"+user+"/", opts, boardsKey+bookmark, "", false)
+		if !ok {
+			return
+		}
 	}
 	var boards []pinterestBoard
-	_ = json.Unmarshal(raw, &boards)
+	_ = json.Unmarshal(rawBoards, &boards)
 
 	name := firstNonEmpty(u.FullName, user)
 	var b strings.Builder
@@ -1897,10 +2328,6 @@ func profilePage(w http.ResponseWriter, r *http.Request, user string) {
 		b.WriteString(`<p class="pin-desc">` + html.EscapeString(about) + `</p>`)
 	}
 	b.WriteString(`</div></div>`)
-	pins := ""
-	if pinsSection != nil {
-		pins = <-pinsSection
-	}
 	if len(boards) == 0 && pins == "" {
 		b.WriteString(`<p style="color:var(--muted);">No public boards or pins.</p>`)
 	}
@@ -1931,11 +2358,7 @@ func profilePage(w http.ResponseWriter, r *http.Request, user string) {
 }
 
 // profilePinsSection is the "Pins" section of a profile's first page, or "".
-func profilePinsSection(r *http.Request, user string) string {
-	items, bm, ok := userPins(r.Context(), user, "")
-	if !ok {
-		return ""
-	}
+func profilePinsSection(r *http.Request, user string, items []json.RawMessage, bm string) string {
 	cards, shown := feedCards(r, items)
 	if shown == 0 {
 		return ""
@@ -1971,9 +2394,48 @@ func profilePinsPage(w http.ResponseWriter, r *http.Request, user, bookmark stri
 
 // boardPage shows a board and the pins Pinterest serves of it.
 func boardPage(w http.ResponseWriter, r *http.Request, user, slug string) {
-	raw, _, ok := pinterestResource(w, r, "board", "BoardResource", "www/[username]/[slug].js",
-		map[string]any{"username": user, "slug": slug, "field_set_key": "detailed"}, "board\x00"+user+"\x00"+slug, "This board doesn't exist or is private.", false)
-	if !ok {
+	bookmark := r.URL.Query().Get("bookmark")
+	if len(bookmark) > 2048 || wantsFeed(r) { // feeds are a board's first page
+		bookmark = ""
+	}
+	before, _ := strconv.Atoi(r.URL.Query().Get("n")) // pins on earlier pages
+	if bookmark == "" || before < 0 || before > 1000000 {
+		before = 0
+	}
+	account := accountOn()
+
+	// The board's page carries the board and its first pins (logged out).
+	boardKey := "board\x00" + user + "\x00" + slug
+	raw, _, ok := cached(boardKey)
+	var pageFeed *pageResource
+	loadBoard := func() bool {
+		status, page, err := loadPage(r.Context(), "/"+user+"/"+url.PathEscape(slug)+"/")
+		if err != nil {
+			renderFetchError(w, r, "board", err)
+			return false
+		}
+		if status == http.StatusNotFound {
+			renderErrorPage(w, r, http.StatusNotFound, "This board doesn't exist or is private.")
+			return false
+		}
+		if status != http.StatusOK {
+			renderUpstreamStatus(w, r, "board", status, "")
+			return false
+		}
+		res := pageResources(page)
+		if len(res["BoardResource"]) == 0 {
+			pageUnreadable(w, r, "board")
+			return false
+		}
+		raw = res["BoardResource"][0].Data
+		apiCache.put(boardKey, nil, raw)
+		pageFeed = &pageResource{Data: []byte("[]")}
+		if f := res["BoardFeedResource"]; len(f) > 0 && len(f[0].Data) > 0 {
+			pageFeed = &f[0]
+		}
+		return true
+	}
+	if !ok && !loadBoard() {
 		return
 	}
 	var bd pinterestBoard
@@ -1985,25 +2447,36 @@ func boardPage(w http.ResponseWriter, r *http.Request, user, slug string) {
 	if !isBoardPath(boardURL) {
 		boardURL = "/" + user + "/" + url.PathEscape(slug) + "/"
 	}
-	bookmark := r.URL.Query().Get("bookmark")
-	if len(bookmark) > 2048 || wantsFeed(r) { // feeds are a board's first page
-		bookmark = ""
+
+	var next string
+	switch {
+	case account:
+		opts := jsonObject{{"board_id", bd.ID}, {"board_url", boardURL}}
+		if bookmark != "" {
+			opts = append(opts, jsonField{"bookmarks", []string{bookmark}})
+		}
+		opts = append(opts, jsonField{"field_set_key", "react_grid_pin"}, jsonField{"page_size", boardPageSize})
+		raw, next, ok = pinterestResource(w, r, "board pins", "BoardFeedResource", "www/[username]/[slug].js", boardURL, opts,
+			"boardfeed\x00"+bd.ID+"\x00"+bookmark+"\x00login", "", true)
+	case bookmark == "":
+		// Logged out, the first pins are those of the board's page.
+		feedKey := "boardfeed\x00" + bd.ID + "\x00\x00out"
+		raw, next, ok = cached(feedKey)
+		if !ok {
+			if pageFeed == nil && !loadBoard() {
+				return
+			}
+			raw, next, ok = pageFeed.Data, endBookmark(pageFeed.NextBookmark), true
+			if string(raw) != "[]" {
+				apiCache.put(feedKey, map[string]string{"bookmark": next}, raw)
+			}
+		}
+	default:
+		// The board page's own options (measured), with the bookmark.
+		opts := jsonObject{{"add_vase", true}, {"board_id", bd.ID}, {"field_set_key", "react_grid_pin"}, {"filter_section_pins", false}, {"gated", true}, {"is_react", true}, {"page_size", 25}, {"prepend", false}, {"redux_normalize_feed", true}, {"bookmarks", []string{bookmark}}}
+		raw, next, ok = pinterestResource(w, r, "board pins", "BoardFeedResource", "www/[username]/[slug].js", boardURL, opts,
+			"boardfeed\x00"+bd.ID+"\x00"+bookmark+"\x00out", "", false)
 	}
-	before, _ := strconv.Atoi(r.URL.Query().Get("n")) // pins on earlier pages
-	if bookmark == "" || before < 0 || before > 1000000 {
-		before = 0
-	}
-	account := accountOn()
-	opts := map[string]any{"board_id": bd.ID, "board_url": boardURL, "field_set_key": "react_grid_pin", "page_size": boardPageSize}
-	if bookmark != "" {
-		opts["bookmarks"] = []string{bookmark}
-	}
-	mode := "out"
-	if account {
-		mode = "login"
-	}
-	raw, next, ok := pinterestResource(w, r, "board pins", "BoardFeedResource", "www/[username]/[slug].js", opts,
-		"boardfeed\x00"+bd.ID+"\x00"+bookmark+"\x00"+mode, "", account)
 	if !ok {
 		return
 	}
@@ -2083,15 +2556,28 @@ func renderFetchError(w http.ResponseWriter, r *http.Request, what string, err e
 
 // renderUpstreamError renders the error page for a non-2xx Pinterest response.
 func renderUpstreamError(w http.ResponseWriter, r *http.Request, what string, resp *http.Response) {
-	log.Printf("pinterest %s: upstream status %d", what, resp.StatusCode)
-	if resp.StatusCode == http.StatusTooManyRequests {
-		if ra := resp.Header.Get("Retry-After"); ra != "" {
-			w.Header().Set("Retry-After", ra)
+	renderUpstreamStatus(w, r, what, resp.StatusCode, resp.Header.Get("Retry-After"))
+}
+
+// renderUpstreamStatus renders the error page for a Pinterest status other
+// than 2xx.
+func renderUpstreamStatus(w http.ResponseWriter, r *http.Request, what string, status int, retryAfter string) {
+	log.Printf("pinterest %s: upstream status %d", what, status)
+	if status == http.StatusTooManyRequests {
+		if retryAfter != "" {
+			w.Header().Set("Retry-After", retryAfter)
 		}
 		renderErrorPage(w, r, http.StatusServiceUnavailable, "Pinterest is rate-limiting this instance (HTTP 429). Try again later.")
 		return
 	}
-	renderErrorPage(w, r, http.StatusBadGateway, fmt.Sprintf("Pinterest returned an error (HTTP %d). Try again later.", resp.StatusCode))
+	renderErrorPage(w, r, http.StatusBadGateway, fmt.Sprintf("Pinterest returned an error (HTTP %d). Try again later.", status))
+}
+
+// pageUnreadable renders the error page for a Pinterest page without the
+// data Pinata reads from it.
+func pageUnreadable(w http.ResponseWriter, r *http.Request, what string) {
+	log.Printf("pinterest %s: the page carries no data Pinata can read", what)
+	renderErrorPage(w, r, http.StatusBadGateway, "Pinterest sent a page Pinata couldn't read.")
 }
 
 // errorPageWriter replaces the mux's plain-text 404/405 bodies with the
@@ -2230,82 +2716,80 @@ func searchHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	bookmark := r.URL.Query().Get("bookmark")
-	csrftoken := r.URL.Query().Get("csrftoken")
 	render := renderSearchResults
+	if wantsFeed(r) || len(bookmark) > 8192 { // measured: over 2,000 bytes
+		bookmark = "" // feeds are a search's first page
+	}
 	if wantsFeed(r) {
-		render, bookmark, csrftoken = renderSearchFeed, "", "" // feeds are a search's first page
+		render = renderSearchFeed
 	}
-
-	dataObj := map[string]any{"options": map[string]any{"query": q}}
-	if bookmark != "" {
-		dataObj["options"].(map[string]any)["bookmarks"] = []string{bookmark}
-	}
-	jb, err := json.Marshal(dataObj)
-	if err != nil {
-		http.Error(w, "internal", http.StatusInternalServerError)
-		return
-	}
-	dataParam := url.QueryEscape(string(jb))
 
 	cacheKey := "search\x00" + q + "\x00" + bookmark
 	if e, ok := apiCache.open(cacheKey, searchTTL); ok {
 		defer e.Close()
 		w.Header().Set("X-Pinata-Cache", "hit")
-		render(w, r, q, csrftoken, e.Meta["csrf"], e.Body, nil)
+		render(w, r, q, e.Body, nil)
 		return
 	}
 
-	var req *http.Request
+	// A search's page loads without its results; the page asks for them.
+	sourceURL := "/search/pins/?q=" + jsURIComponent(q)
+	method := "GET"
 	if bookmark == "" {
-		u := pinterestSearchURL + "?data=" + dataParam
-		req, err = http.NewRequestWithContext(r.Context(), "GET", u, nil)
+		status, _, err := loadPage(r.Context(), sourceURL)
+		if err != nil {
+			renderFetchError(w, r, "search", err)
+			return
+		}
+		if status != http.StatusOK {
+			renderUpstreamStatus(w, r, "search", status, "")
+			return
+		}
 	} else {
-		body := "data=" + dataParam
-		req, err = http.NewRequestWithContext(r.Context(), "POST", pinterestSearchURL, strings.NewReader(body))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		method = "POST" // the next pages, as the web app asks for them
 	}
-	if err != nil {
-		http.Error(w, "failed to build request", http.StatusInternalServerError)
-		return
-	}
-	req.Header.Set("x-pinterest-pws-handler", "www/search/[scope].js")
-	if csrftoken != "" {
-		req.Header.Set("x-csrftoken", csrftoken)
-		req.Header.Set("Cookie", "csrftoken="+csrftoken)
-	}
-
-	resp, err := httpClient.Do(req)
+	resp, err := guestAPI(r.Context(), method, "BaseSearchResource", "www/search/[scope].js", sourceURL, searchOptions(q, sourceURL, bookmark))
 	if err != nil {
 		renderFetchError(w, r, "search", err)
 		return
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		renderUpstreamError(w, r, "search", resp)
 		return
-	}
-
-	var newCsrf string
-	for _, c := range resp.Cookies() {
-		if strings.EqualFold(c.Name, "csrftoken") {
-			newCsrf = c.Value
-			break
-		}
 	}
 	var copyBody *bytes.Buffer
 	if apiCache != nil {
 		copyBody = &bytes.Buffer{}
 	}
-	if render(w, r, q, csrftoken, newCsrf, resp.Body, copyBody) && copyBody != nil {
-		apiCache.put(cacheKey, map[string]string{"csrf": newCsrf}, copyBody.Bytes())
+	if render(w, r, q, resp.Body, copyBody) && copyBody != nil {
+		apiCache.put(cacheKey, nil, copyBody.Bytes())
 	}
+}
+
+// searchOptions are a search's options, as a logged-out page asks for them
+// (measured), with bookmark for a next page.
+func searchOptions(q, sourceURL, bookmark string) jsonObject {
+	o := jsonObject{
+		{"query", q}, {"scope", "pins"}, {"appliedProductFilters", "---"}, {"domains", nil},
+		{"user", nil}, {"seoDrawerEnabled", false}, {"applied_unified_filters", nil},
+		{"auto_correction_disabled", false}, {"filter_genai", false}, {"journey_depth", nil},
+		{"source_id", nil}, {"source_module_id", nil}, {"source_url", sourceURL},
+		{"static_feed", false}, {"selected_one_bar_modules", nil}, {"query_pin_sigs", nil},
+		{"page_size", 25}, {"gated", true}, {"price_max", nil}, {"price_min", nil},
+		{"query_pins", nil}, {"request_params", nil}, {"top_pin_ids", nil}, {"article", nil},
+		{"corpus", nil}, {"filters", nil}, {"rs", "direct_navigation"},
+	}
+	if bookmark != "" {
+		o = append(o, jsonField{"bookmarks", []string{bookmark}})
+	}
+	return o
 }
 
 // renderSearchResults streams a results page from a Pinterest search
 // response. With copyBody, it also keeps the response there, and it reports
 // whether the response was complete and had results, so worth caching.
-func renderSearchResults(w http.ResponseWriter, r *http.Request, q, csrftoken, newCsrf string, body io.Reader, copyBody *bytes.Buffer) bool {
+func renderSearchResults(w http.ResponseWriter, r *http.Request, q string, body io.Reader, copyBody *bytes.Buffer) bool {
 	if copyBody != nil {
 		body = io.TeeReader(io.LimitReader(body, 8<<20), copyBody)
 	}
@@ -2394,15 +2878,7 @@ func renderSearchResults(w http.ResponseWriter, r *http.Request, q, csrftoken, n
 		_, _ = io.WriteString(w, `<p style="color:var(--muted);">No results for "`+html.EscapeString(q)+`".</p>`)
 	}
 	if nextBookmark != "" {
-		qenc := url.QueryEscape(q)
-		benc := url.QueryEscape(nextBookmark)
-		cenc := ""
-		if newCsrf != "" {
-			cenc = "&csrftoken=" + url.QueryEscape(newCsrf)
-		} else if csrftoken != "" {
-			cenc = "&csrftoken=" + url.QueryEscape(csrftoken)
-		}
-		next := "/search?q=" + qenc + "&bookmark=" + benc + cenc
+		next := "/search?q=" + url.QueryEscape(q) + "&bookmark=" + url.QueryEscape(nextBookmark)
 		_, _ = io.WriteString(w, `<div class="pagination"><a href="`+html.EscapeString(next)+`">Next page</a></div>`)
 	}
 	_, _ = io.WriteString(w, footerHTML)
@@ -2438,6 +2914,7 @@ type pinData struct {
 	CloseupDescription string `json:"closeup_unified_description"`
 	AltText            string `json:"alt_text"`
 	AutoAltText        string `json:"auto_alt_text"`
+	SeoAltText         string `json:"seo_alt_text"`
 	Link               string `json:"link"`
 	Domain             string `json:"domain"`
 	CreatedAt          string `json:"created_at"`
@@ -2759,9 +3236,6 @@ func pinHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func pinFromPinterest(w http.ResponseWriter, r *http.Request, id string) {
-	// Related pins load alongside the pin, so they add no wait.
-	related := make(chan string, 1)
-	go func() { related <- relatedSection(r, id) }()
 	cacheKey := "pin\x00" + id
 	if e, ok := apiCache.open(cacheKey, pinTTL); ok {
 		var p pinData
@@ -2769,54 +3243,172 @@ func pinFromPinterest(w http.ResponseWriter, r *http.Request, id string) {
 		e.Close()
 		if err == nil {
 			w.Header().Set("X-Pinata-Cache", "hit")
-			renderPinData(w, r, id, &p, related)
+			renderPinData(w, r, id, &p, relatedSection(r, id))
 			return
 		}
 	}
-	data, _ := json.Marshal(map[string]any{"options": map[string]any{"id": id, "field_set_key": "detailed"}})
-	req, err := http.NewRequestWithContext(r.Context(), "GET", pinterestPinURL+"?data="+url.QueryEscape(string(data)), nil)
-	if err != nil {
-		renderErrorPage(w, r, http.StatusInternalServerError, "Couldn't build the request to Pinterest.")
-		return
-	}
-	req.Header.Set("x-pinterest-pws-handler", "www/pin/[id].js")
-
-	resp, err := httpClient.Do(req)
+	// The pin comes in its page; the page then asks for the related pins.
+	status, page, err := loadPage(r.Context(), "/pin/"+id+"/")
 	if err != nil {
 		renderFetchError(w, r, "pin", err)
 		return
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
+	if status == http.StatusNotFound {
 		renderErrorPage(w, r, http.StatusNotFound, "This pin doesn't exist or was deleted.")
 		return
 	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		renderUpstreamError(w, r, "pin", resp)
+	if status != http.StatusOK {
+		renderUpstreamStatus(w, r, "pin", status, "")
 		return
 	}
-
-	var body struct {
-		ResourceResponse struct {
-			Data *pinData `json:"data"`
-		} `json:"resource_response"`
+	var p *pinData
+	for _, res := range pageResources(page)["PinResource"] {
+		var d pinData
+		if json.Unmarshal(res.Data, &d) == nil && d.ID == id {
+			p = &d
+			break
+		}
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&body); err != nil || body.ResourceResponse.Data == nil {
-		log.Printf("pinterest pin: unreadable response (decode error: %v)", err)
-		renderErrorPage(w, r, http.StatusBadGateway, "Pinterest sent a response Pinata couldn't read.")
+	if p == nil {
+		p = relayPin(page, id)
+	}
+	if p == nil {
+		pageUnreadable(w, r, "pin")
 		return
 	}
-	p := body.ResourceResponse.Data
-	if renderPinData(w, r, id, p, related) {
+	if renderPinData(w, r, id, p, relatedSection(r, id)) {
 		if b, err := json.Marshal(p); err == nil {
 			apiCache.put(cacheKey, nil, b)
 		}
 	}
 }
 
-// renderPinData renders a pin page from PinResource data and reports whether
-// the pin could be shown.
-func renderPinData(w http.ResponseWriter, r *http.Request, id string, p *pinData, related <-chan string) bool {
+// relayPin reads a pin from the GraphQL answers a pin page carries, the way
+// Pinterest renders it for some logged-out visitors instead of PinResource
+// (measured: experiment web_closeup_rest_rollback_unauth, "control"). Two
+// answers of v3GetPinQueryv2 hold the pin between them, with PinResource's
+// fields in camelCase, its images as images_<size> and its ID as entityId.
+func relayPin(page []byte, id string) *pinData {
+	const mark = `data-relay-completed-request="true"`
+	merged := map[string]any{}
+	for rest := page; ; {
+		i := bytes.Index(rest, []byte(mark))
+		if i < 0 {
+			break
+		}
+		rest = rest[i+len(mark):]
+		end := bytes.Index(rest, []byte("</script>"))
+		if end < 0 {
+			break
+		}
+		script := rest[:end]
+		rest = rest[end:]
+		// The script registers the answer: ("<query, URL-encoded>", {answer})
+		j := bytes.Index(script, []byte(`", {`))
+		if j < 0 {
+			continue
+		}
+		var answer struct {
+			Data struct {
+				Pin *struct {
+					Data map[string]any `json:"data"`
+				} `json:"v3GetPinQueryv2"`
+			} `json:"data"`
+		}
+		if json.NewDecoder(bytes.NewReader(script[j+3:])).Decode(&answer) != nil || answer.Data.Pin == nil {
+			continue
+		}
+		if d := answer.Data.Pin.Data; d["entityId"] == id {
+			mergeJSON(merged, d)
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	b, err := json.Marshal(restFields(merged))
+	if err != nil {
+		return nil
+	}
+	var p pinData
+	if json.Unmarshal(b, &p) != nil || p.ID != id {
+		return nil
+	}
+	return &p
+}
+
+// mergeJSON adds to dst what src has and dst lacks, objects included.
+func mergeJSON(dst, src map[string]any) {
+	for k, v := range src {
+		switch cur := dst[k].(type) {
+		case nil:
+			dst[k] = v
+		case map[string]any:
+			if m, ok := v.(map[string]any); ok {
+				mergeJSON(cur, m)
+			}
+		}
+	}
+}
+
+// restFields turns a GraphQL object into its PinResource form: snake_case
+// keys, images_<size> into images, entityId into id (GraphQL's own id, an
+// opaque node ID, is dropped).
+func restFields(m map[string]any) map[string]any {
+	out := map[string]any{}
+	images := map[string]any{}
+	for k, v := range m {
+		switch {
+		case k == "id" || k == "__typename":
+		case k == "entityId":
+			out["id"] = v
+		case strings.HasPrefix(k, "images_"):
+			images[strings.TrimPrefix(k, "images_")] = restValue(v)
+		default:
+			out[snakeCase(k)] = restValue(v)
+		}
+	}
+	if len(images) > 0 {
+		out["images"] = images
+	}
+	return out
+}
+
+func restValue(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		return restFields(t)
+	case []any:
+		for i := range t {
+			t[i] = restValue(t[i])
+		}
+	}
+	return v
+}
+
+// snakeCase turns a camelCase key ("closeupUnifiedDescription") into
+// snake_case; keys that aren't plain camelCase ("V_720P") stay as they are.
+func snakeCase(k string) string {
+	if k == "" || k[0] < 'a' || k[0] > 'z' {
+		return k
+	}
+	var b strings.Builder
+	for _, c := range k {
+		switch {
+		case c >= 'A' && c <= 'Z':
+			b.WriteByte('_')
+			b.WriteRune(c + 'a' - 'A')
+		case c >= 'a' && c <= 'z' || c >= '0' && c <= '9':
+			b.WriteRune(c)
+		default:
+			return k
+		}
+	}
+	return b.String()
+}
+
+// renderPinData renders a pin page from PinResource data, with the related
+// pins' section, and reports whether the pin could be shown.
+func renderPinData(w http.ResponseWriter, r *http.Request, id string, p *pinData, related string) bool {
 	orig := fullImage(p.Images["orig"], p.Images["736x"])
 	if !isPinimgURL(orig.URL) {
 		renderErrorPage(w, r, http.StatusBadGateway, "This pin has no image Pinata can show.")
@@ -2824,7 +3416,7 @@ func renderPinData(w http.ResponseWriter, r *http.Request, id string, p *pinData
 	}
 	v := pinView{
 		Link: "/pin/" + id, Title: p.Title, Desc: firstNonEmpty(p.CloseupDescription, p.Description),
-		Orig: orig.URL, Width: orig.Width, Height: orig.Height, Alt: firstNonEmpty(p.AltText, p.AutoAltText),
+		Orig: orig.URL, Width: orig.Width, Height: orig.Height, Alt: firstNonEmpty(p.AltText, p.AutoAltText, p.SeoAltText),
 		SourceURL: p.Link, Domain: p.Domain, CreatedAt: p.CreatedAt, IsVideo: p.IsVideo, Color: p.DominantColor,
 		Video: pinVideoPath(p.Videos, p.StoryPin),
 	}
@@ -2843,7 +3435,7 @@ func renderPinData(w http.ResponseWriter, r *http.Request, id string, p *pinData
 	if p.Aggregated != nil {
 		v.Saves = p.Aggregated.Stats.Saves
 	}
-	v.Related = <-related
+	v.Related = related
 	renderPinPage(w, r, v)
 	return true
 }
@@ -2855,30 +3447,33 @@ func renderPinData(w http.ResponseWriter, r *http.Request, id string, p *pinData
 // opened by their Pinterest ID (Pinterest links, short links) get related
 // pins. The newer RelatedModulesResource needs an account.
 
-// relatedPins fetches a page of the pins Pinterest relates to pin id.
+// relatedPins fetches a page of the pins Pinterest relates to pin id, with
+// the options of a logged-out pin page (measured).
 func relatedPins(ctx context.Context, id, bookmark string) ([]json.RawMessage, string, bool) {
-	opts := map[string]any{"pin": id, "add_vase": true, "show_seo_canonical_pins": true, "source": "unknown", "top_level_source": "unknown", "page_size": 25}
+	opts := jsonObject{{"gated", true}, {"page_size", 25}, {"pin", id}}
 	if bookmark != "" {
-		opts["bookmarks"] = []string{bookmark}
+		opts = append(opts, jsonField{"bookmarks", []string{bookmark}})
 	}
-	return fetchFeed(ctx, "related pins", "RelatedPinFeedResource", "www/pin/[id].js", opts, "related\x00"+id+"\x00"+bookmark)
+	return fetchFeed(ctx, "related pins", "RelatedPinFeedResource", "www/pin/[id].js", "/pin/"+id+"/", opts, "related\x00"+id+"\x00"+bookmark)
 }
 
 // userPins fetches a page of a profile's pins, those saved outside boards
 // ("Quick saves") included. Measured: UserPinsResource answers logged out,
 // about 22 pins a page with numeric IDs and a bookmark for the next; a
 // profile whose pins are all quick saves lists no boards at all.
+// The options are those a logged-out profile page renders with.
 func userPins(ctx context.Context, user, bookmark string) ([]json.RawMessage, string, bool) {
-	opts := map[string]any{"username": user, "field_set_key": "grid_item", "page_size": 25}
+	opts := jsonObject{{"add_vase", false}, {"field_set_key", "mobile_grid_item"}, {"gated", true}, {"is_own_profile_pins", false}, {"page_size", 25}, {"username", user}}
 	if bookmark != "" {
-		opts["bookmarks"] = []string{bookmark}
+		opts = append(opts, jsonField{"bookmarks", []string{bookmark}})
 	}
-	return fetchFeed(ctx, "profile pins", "UserPinsResource", "www/[username].js", opts, "userpins\x00"+user+"\x00"+bookmark)
+	return fetchFeed(ctx, "profile pins", "UserPinsResource", "www/[username].js", "/"+user+"/", opts, "userpins\x00"+user+"\x00"+bookmark)
 }
 
-// fetchFeed fetches a page of a Pinterest feed, logged out. It never renders
-// anything: pages show without the feed on failure.
-func fetchFeed(ctx context.Context, what, resource, handler string, opts map[string]any, cacheKey string) ([]json.RawMessage, string, bool) {
+// fetchFeed fetches a page of a Pinterest feed, logged out, as the page at
+// sourceURL asks for it. It never renders anything: pages show without the
+// feed on failure.
+func fetchFeed(ctx context.Context, what, resource, handler, sourceURL string, opts jsonObject, cacheKey string) ([]json.RawMessage, string, bool) {
 	var items []json.RawMessage
 	if e, ok := apiCache.open(cacheKey, searchTTL); ok {
 		err := json.NewDecoder(e.Body).Decode(&items)
@@ -2888,13 +3483,7 @@ func fetchFeed(ctx context.Context, what, resource, handler string, opts map[str
 			return items, bm, true
 		}
 	}
-	data, _ := json.Marshal(map[string]any{"options": opts, "context": map[string]any{}})
-	req, err := http.NewRequestWithContext(ctx, "GET", pinterestResourceBase+resource+"/get/?data="+url.QueryEscape(string(data)), nil)
-	if err != nil {
-		return nil, "", false
-	}
-	req.Header.Set("x-pinterest-pws-handler", handler)
-	resp, err := httpClient.Do(req)
+	resp, err := guestAPI(ctx, "GET", resource, handler, sourceURL, opts)
 	if err != nil {
 		var uerr *url.Error
 		if errors.As(err, &uerr) {

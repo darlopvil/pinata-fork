@@ -16,7 +16,7 @@ This is darlopvil's fork of [Pinata by gigirassy](https://codeberg.org/gigirassy
 
 - **Pin pages** at `/pin/{id}`, also in Pinterest's `<slug>--<id>` form, with title, description, source link, pinner, board, date and saves. Search results link to them too: logged-out searches return pin IDs Pinterest won't resolve, so their cards carry the pin's data in a signed link.
 - **Profiles and boards** at their Pinterest paths (`/<user>/`, `/<user>/<board>/`): a profile's boards with their covers and its pins (quick saves outside any board included), both paginated, and a board's pins, page by page. Without an account Pinterest serves boards only in part (24 pins of a 460-pin board, in one measurement), and Pinata says how many it shows; with the optional account (below), close to the whole board. Pin pages link to the pinner's profile and to the board.
-- **More like this** on pin pages opened by their Pinterest ID (Pinterest links, short links), with further pages: the pins Pinterest relates to that one, fetched alongside the pin so the page doesn't wait longer. Pins opened from search results, boards or other related pins don't get them: Pinterest only gives related pins for a pin's numeric ID, and those pins only come with opaque ones.
+- **More like this** on pin pages opened by their Pinterest ID (Pinterest links, short links), with further pages: the pins Pinterest relates to that one. Pins opened from search results, boards or other related pins don't get them: Pinterest only gives related pins for a pin's numeric ID, and those pins only come with opaque ones.
 - **RSS feeds** of searches and boards, to follow them from a feed reader: an RSS link next to their title, also announced to readers in the page, at the same address plus `?format=rss`. A feed is the first page of results; it comes from the same cache as the page and asks readers to check hourly, so following a search costs Pinterest a few requests an hour at most. Entries link to the instance's pin pages, with the instance's thumbnail.
 - **Short links** (`pin.it/<code>`) at `/pin.it/<code>`: Pinata asks Pinterest once where the link leads, caches the answer for good and opens that pin, board or profile, without the tracking parameters Pinterest adds (`invite_code`, `sender`). Pinterest links pasted in the search box, short or full and from any Pinterest domain, open here too.
 - **Save buttons that don't reload the page**, on cards, pin pages and searches. The heart saves the pin, and the homepage shows saved pins as thumbnails that open their pin page.
@@ -26,6 +26,7 @@ This is darlopvil's fork of [Pinata by gigirassy](https://codeberg.org/gigirassy
 - **Animated GIFs** in search results, or still images if you prefer (Animate GIFs: never).
 - **Downloaded images are named after the pin**, instead of `image_proxy`, and pin pages have a **Download** button next to "Full size".
 - **Lighter thumbnails**, resized from Pinterest's own JPEG variants instead of the full originals: on 10 test results, 148 KB instead of 20.1 MB with GIFs shown still.
+- **Talks to Pinterest like a logged-out browser**: each page loads as Firefox loads it, and asks Pinterest only for what that page asks for, with the same options, headers and cookies (see below).
 - **Optional disk cache**: images are kept until a size cap, search pages, profiles, boards, related pins and feeds for 15 minutes, pins for an hour and short links for good, so reloads, going back, feed readers and other devices don't ask Pinterest again.
 - **Image placeholders**: real alt text and each pin's dominant color while images load.
 - **Error pages** that say what happened: Pinterest rate-limiting the instance, Pinterest errors, no results, unknown pages.
@@ -82,6 +83,7 @@ Requires Go 1.26 or newer. Pinata listens on port 8080.
 | `PINATA_CACHE_IMAGES_MB` | Size cap of the image cache, in MB (default 1024). The least recently used images go first. |
 | `PINATA_CACHE_API_MB` | Size cap of the cache of search pages, profiles, boards and pins, in MB (default 64). |
 | `PINATA_HTTP_SIDECAR` | URL of the HTTP sidecar's `/fetch`, e.g. `http://pinata-sidecar:35358/fetch` (see HTTP sidecar). Empty: Pinata talks to Pinterest itself. |
+| `PINATA_ACCEPT_LANGUAGE` | The `Accept-Language` Pinata sends, as a Firefox in the instance's language would, e.g. `es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7` (default `en-US,en;q=0.9`). |
 | `PINATA_PINTEREST_SESSION`, `PINATA_PINTEREST_CSRF` | The `_pinterest_sess` and `csrftoken` cookies of an optional throwaway account, used for board pages only (see Pinterest account). Empty: no account. |
 
 ### Monitoring
@@ -101,7 +103,7 @@ sidecar: ok
 
 ### HTTP sidecar (recommended)
 
-On its own, Pinata talks to Pinterest with Go's TLS handshake over HTTP/1.1, which no browser has, whatever User-Agent it sends. Pinterest can tell, and it has stopped serving instances' addresses without an account after weeks of requests like that. `sidecar/` is a small service built on [curl_cffi](https://github.com/lexiforest/curl_cffi) that sends the same requests, with the headers Pinata chooses, using Firefox's TLS and HTTP/2 fingerprint, and asks for compressed responses as the browser does. Every request to Pinterest's own hosts goes through it (its API and its short links, with an account or without); images and videos still come from the CDN directly. It only fetches `https://*.pinterest.com` (`ALLOWED_HOSTS`), so it can't be used as an open proxy, and it publishes no port.
+On its own, Pinata talks to Pinterest with Go's TLS handshake over HTTP/1.1, which no browser has, whatever User-Agent it sends. Pinterest can tell, and it has stopped serving instances' addresses without an account after weeks of requests like that. `sidecar/` is a small service built on [curl_cffi](https://github.com/lexiforest/curl_cffi) that sends the same requests, with the headers Pinata chooses and in its order, using Firefox's TLS and HTTP/2 fingerprint, and asks for compressed responses as the browser does. Every request to Pinterest's own hosts goes through it (its API and its short links, with an account or without); images and videos still come from the CDN directly. It only fetches `https://*.pinterest.com` (`ALLOWED_HOSTS`), so it can't be used as an open proxy, and it publishes no port.
 
 `compose.example.yml` includes it and turns it on with `PINATA_HTTP_SIDECAR=http://pinata-sidecar:35358/fetch`. Whatever goes out through the sidecar leaves from the sidecar's network, not Pinata's.
 
@@ -119,6 +121,17 @@ Browser fingerprints age. To move to a newer profile:
 
 - Pass `X-Forwarded-Proto: https`, so cookies get the `Secure` flag. Nginx Proxy Manager and most proxies do this by default.
 - Responses that set the bookmarks cookie stay under 4 KB of headers, the default upstream buffer of nginx (`proxy_buffer_size`), so no proxy tuning is needed.
+
+## Talking to Pinterest like a browser
+
+A logged-out visitor can't move around Pinterest: a sign-in dialog covers every page, so each page they see is a page load. Pinterest renders the pin, board or profile into the HTML, with the data in a JSON script, and the page asks for little more: a search's results, the first related pins, a profile's next boards. Pinata does the same, as measured in Firefox 162:
+
+- Each Pinata page loads the matching Pinterest page, with Firefox's headers for a page load, and reads the data from it: one request for a pin, a board (its pins too, without an account) or a profile (its boards and pins too). Searches load their page and then ask for the results, as the page does. Pin pages come in two forms, depending on the experiment group Pinterest puts the visitor in: with the pin as a `PinResource` response, or as GraphQL answers (`v3GetPinQueryv2`); Pinata reads both.
+- The requests a page makes go with the web app's options, in its order, and its headers: `x-app-version` (taken from the pages), `x-pinterest-source-url`, trace IDs, `Sec-Fetch-*` and the rest, in Firefox's order when the HTTP sidecar sends them.
+- Cookies come and go as in a browser: Pinterest's responses set them (`csrftoken`, `_pinterest_sess`, `_routing_id`...) and every request carries those for its host. Without them, Pinata first loads Pinterest's home page, as a visit would.
+- Pinterest answers `www.pinterest.com` with a redirect to the country's domain (`es.pinterest.com` from Spain); Pinata follows it once and then goes there directly.
+
+The next pages of a search, of a board, of a profile's pins and of related pins are still asked for logged out, which no logged-out browser can do.
 
 ## JavaScript
 

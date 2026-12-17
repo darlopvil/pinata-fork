@@ -23,6 +23,8 @@ services:
       # HTTP/2 fingerprint (see README). Remove it and the pinata-sidecar
       # service to let Pinata talk to Pinterest itself.
       - PINATA_HTTP_SIDECAR=http://pinata-sidecar:35358/fetch
+      # The Accept-Language of a Firefox in the instance's language.
+      - PINATA_ACCEPT_LANGUAGE=en-US,en;q=0.9
       # Optional disk cache for images, search pages and pins. Uncomment these
       # lines and the volume below to enable it. Caps are in MB.
       # - PINATA_CACHE_DIR=/cache
