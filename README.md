@@ -99,7 +99,7 @@ sidecar: ok
 ```
 
 - `account`: `none` without an account; `on` while it logs in; `off` once Pinterest stopped taking it (set new cookies and restart).
-- `pinterest`: what Pinterest's latest answers said of the instance: `blocked` when the latest was a 403 (as when Pinterest stops serving an address), `rate-limited` when it was a 429, `flagged-as-bot` when Pinterest's latest page or answer took the instance for a bot (every one says so, in `client_context.is_bot`), and `ok` otherwise. It reflects real traffic, so a monitor that also opens a search now and then keeps it current.
+- `pinterest`: what Pinterest's latest answers said of the instance: `blocked` while Pinterest refuses the logged-out visitor (a 403, as when it stops serving an address logged out; the account, if there is one, stands in for it meanwhile), `rate-limited` when it was a 429, `flagged-as-bot` when Pinterest's latest page or answer took the instance for a bot (every one says so, in `client_context.is_bot`), and `ok` otherwise. It reflects real traffic, so a monitor that also opens a search now and then keeps it current.
 - `sidecar`: `none` without the HTTP sidecar; `ok` while its latest request worked; `failing` when it didn't answer or couldn't reach Pinterest.
 
 ### HTTP sidecar (recommended)
@@ -155,7 +155,9 @@ Measured on a 460-pin board: 24 pins logged out, 411 with an account. Board pins
 - Set them as `PINATA_PINTEREST_SESSION` and `PINATA_PINTEREST_CSRF`, in an env file only the instance can read.
 - If the session stops working (it expired, or Pinterest banned the account), Pinata goes on logged out and logs it once: set new cookies and restart.
 
-What it costs: the boards, and the next pages of searches and related pins, opened through the instance are tied to that account, and Pinterest may ban it.
+If Pinterest refuses the logged-out visitor (a 403, as when it stopped serving an instance's address logged out), the account also stands in for it, as a logged-in user moves around the site, with the web app's options measured logged in: pins (`PinResource`), the first page of searches (as typed in the search box) and profiles (the user and its boards; logged-in profiles show no loose pins: Pinterest answers that request with 403, measured). Every 10 minutes the next request tries the visitor again, and as soon as Pinterest serves it, the account goes back to what only a user can do. Meanwhile `/healthz` says `pinterest: blocked`, and the instance keeps working.
+
+What it costs: the boards, and the next pages of searches and related pins, opened through the instance are tied to that account, and Pinterest may ban it; while Pinterest refuses the visitor, so is everything else.
 
 ## Privacy
 
