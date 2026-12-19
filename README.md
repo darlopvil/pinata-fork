@@ -29,11 +29,11 @@ This is darlopvil's fork of [Pinata by gigirassy](https://codeberg.org/gigirassy
 - **Lighter thumbnails**, resized from Pinterest's own JPEG variants instead of the full originals: on 10 test results, 148 KB instead of 20.1 MB with GIFs shown still.
 - **Talks to Pinterest like a logged-out browser**: each page loads as Firefox loads it, and asks Pinterest only for what that page asks for, with the same options, headers and cookies (see below). With the HTTP sidecar, the requests also carry Firefox's TLS and HTTP/2 fingerprint and go over kept-open connections, as a browser's do.
 - **Optional throwaway account**, used only where a visitor can't go on: whole boards, and the next pages of searches and related pins. If Pinterest stops serving the instance logged out (403), the account stands in for the visitor until Pinterest serves it again, so the instance keeps working (see Pinterest account).
-- **Fewer requests to Pinterest when it fails**: a failure is remembered for a while and answered from memory (a missing pin for 10 minutes, a refusal for a minute, a server error for 30 seconds), and a rate limit pauses every request for as long as Pinterest asks.
+- **Fewer requests to Pinterest when it fails**: a failure is remembered for a while and answered from memory (a missing pin or profile for 10 minutes, a refusal for a minute, a server error for 30 seconds), and a rate limit pauses every request for as long as Pinterest asks.
 - **Health check** at `/healthz` for uptime monitors: the instance, the account, the sidecar, and what Pinterest's latest answers said (rate-limited, blocked, taken for a bot), without asking Pinterest anything.
 - **Optional disk cache**: images are kept until a size cap, search pages, profiles, boards, related pins and feeds for 15 minutes, pins for an hour and short links for good, so reloads, going back, feed readers and other devices don't ask Pinterest again.
 - **Image placeholders**: real alt text and each pin's dominant color while images load.
-- **Error pages** that say what happened: Pinterest rate-limiting the instance, Pinterest errors, pins that don't exist, no results, unknown pages.
+- **Error pages** that say what happened: Pinterest rate-limiting the instance, Pinterest errors, pins and profiles that don't exist, no results, unknown pages.
 - A favicon.
 
 ### Bug fixes
@@ -139,7 +139,7 @@ A logged-out visitor can't move around Pinterest: a sign-in dialog covers every 
 
 A visitor gets no further than that: a sign-in dialog covers the rest. With the optional account (below), Pinata goes on as a logged-in user does, without page loads: the next pages of a search (from the visitor's bookmark: measured to work) and of related pins, and boards, with the web app's options and the headers measured logged in. Like any browser's, the account's session starts with a page load: the home page, when it has no cookies from one (they last a day). Without one, those next pages are still asked for logged out, which no logged-out browser can do, and so are a profile's next pins, which logged-in profiles don't show.
 
-When Pinterest refuses or fails a request, asking again at once changes nothing, and it is the requests Pinterest counts when it rate-limits or blocks an address. So Pinata remembers each failure and answers the same request with it, without asking Pinterest: a pin that doesn't exist, and any 404, for 10 minutes (Pinterest answers a missing pin's page with 200, without the pin, and says so inside: measured), a refusal (403) for a minute, a failure of Pinterest's (5xx) for 30 seconds. A rate limit (429) holds every request to Pinterest for as long as it says (`Retry-After`, up to 10 minutes), or a minute.
+When Pinterest refuses or fails a request, asking again at once changes nothing, and it is the requests Pinterest counts when it rate-limits or blocks an address. So Pinata remembers each failure and answers the same request with it, without asking Pinterest: a pin or profile that doesn't exist, and any 404, for 10 minutes (Pinterest answers a missing pin's or profile's page with 200, without its data, and says so inside: measured), a refusal (403) for a minute, a failure of Pinterest's (5xx) for 30 seconds. A rate limit (429) holds every request to Pinterest for as long as it says (`Retry-After`, up to 10 minutes), or a minute.
 
 ## JavaScript
 
