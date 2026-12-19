@@ -89,7 +89,7 @@ var (
 const maxFailures = 4096
 
 func (t rememberFailures) RoundTrip(req *http.Request) (*http.Response, error) {
-	if !isPinterestHost(req.URL.Hostname()) {
+	if !talksToPinterest(req.URL.Hostname()) {
 		return t.RoundTripper.RoundTrip(req)
 	}
 	now := time.Now()
@@ -224,7 +224,7 @@ type sidecarClientKey struct{}
 type viaSidecar struct{ http.RoundTripper }
 
 func (t viaSidecar) RoundTrip(req *http.Request) (*http.Response, error) {
-	if sidecarURL == "" || req.URL.Scheme != "https" || !isPinterestHost(req.URL.Hostname()) {
+	if sidecarURL == "" || req.URL.Scheme != "https" || !talksToPinterest(req.URL.Hostname()) {
 		return t.RoundTripper.RoundTrip(req)
 	}
 	var body []byte
@@ -1766,7 +1766,7 @@ type pinterestStatus struct{ http.RoundTripper }
 
 func (t pinterestStatus) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.RoundTripper.RoundTrip(req)
-	if err == nil && isPinterestHost(req.URL.Hostname()) {
+	if err == nil && talksToPinterest(req.URL.Hostname()) {
 		visitor := req.Context().Value(sidecarClientKey{}) != "account"
 		switch {
 		case resp.StatusCode == http.StatusTooManyRequests:
@@ -2195,6 +2195,12 @@ func isPinterestHost(h string) bool {
 	return strings.HasPrefix(h, "pinterest.") || strings.HasSuffix(h, ".pinterest.com")
 }
 
+// talksToPinterest reports whether a request to host h goes to Pinterest:
+// its own hosts, and pin.it, its short links' host.
+func talksToPinterest(h string) bool {
+	return isPinterestHost(h) || strings.EqualFold(h, "pin.it")
+}
+
 // pastedLinkPath returns the instance's path for a Pinterest link pasted in
 // the search box: a short link or a pin, profile or board URL.
 func pastedLinkPath(q string) (string, bool) {
@@ -2231,24 +2237,20 @@ func shortLinkHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	req, err := http.NewRequestWithContext(r.Context(), "GET", pinterestShortenerURL+code+"/redirect/", nil)
-	if err != nil {
-		renderErrorPage(w, r, http.StatusInternalServerError, "Couldn't build the request to Pinterest.")
+	// As Firefox opens a short link (measured, typed in the address bar):
+	// pin.it redirects to Pinterest's shortener, which redirects to the
+	// pin's address; each hop is a page load with the same headers, and
+	// Sec-Fetch-Site stays "none". Pinata stops there and opens the pin
+	// itself, without the tracking parameters.
+	loc, ok := shortLinkHop(w, r, "https://pin.it/"+code)
+	if !ok {
 		return
 	}
-	guest.setPageHeaders(req, true) // opening a short link is a page load
-	resp, err := shortLinkClient.Do(req)
-	if err != nil {
-		renderFetchError(w, r, "short link", err)
-		return
+	if loc != nil && strings.EqualFold(loc.Hostname(), "api.pinterest.com") && strings.HasPrefix(loc.Path, "/url_shortener/") {
+		if loc, ok = shortLinkHop(w, r, loc.String()); !ok {
+			return
+		}
 	}
-	guest.keep(resp)
-	resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		renderUpstreamError(w, r, "short link", resp)
-		return
-	}
-	loc, _ := resp.Location()
 	p, ok := pinterestPath(loc)
 	if !ok {
 		renderErrorPage(w, r, http.StatusNotFound, "This short link doesn't lead to a pin, board or profile: it has expired or never existed.")
@@ -2256,6 +2258,34 @@ func shortLinkHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	apiCache.put(cacheKey, nil, []byte(p))
 	http.Redirect(w, r, p, http.StatusFound)
+}
+
+// shortLinkHop asks for one hop of a short link's redirects, as a page load,
+// and returns where it leads (nil if nowhere). On failure it has written the
+// error page.
+func shortLinkHop(w http.ResponseWriter, r *http.Request, rawURL string) (*url.URL, bool) {
+	req, err := http.NewRequestWithContext(guest.context(r.Context()), "GET", rawURL, nil)
+	if err != nil {
+		renderErrorPage(w, r, http.StatusInternalServerError, "Couldn't build the request to Pinterest.")
+		return nil, false
+	}
+	guest.setPageHeaders(req, false) // no TE on these hops (measured)
+	resp, err := shortLinkClient.Do(req)
+	if err != nil {
+		renderFetchError(w, r, "short link", err)
+		return nil, false
+	}
+	guest.keep(resp)
+	resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		renderUpstreamError(w, r, "short link", resp)
+		return nil, false
+	}
+	loc, err := resp.Location()
+	if err != nil {
+		return nil, true
+	}
+	return loc, true
 }
 
 // isPinterestUser reports whether s can be a Pinterest username: ASCII

@@ -34,7 +34,7 @@ from curl_cffi.const import CurlInfo, CurlOpt
 IMPERSONATE = os.environ.get("IMPERSONATE", "firefox160")
 ALLOWED_HOSTS = [
     host.strip().lower()
-    for host in os.environ.get("ALLOWED_HOSTS", "pinterest.com").split(",")
+    for host in os.environ.get("ALLOWED_HOSTS", "pinterest.com,pin.it").split(",")
     if host.strip()
 ]
 TIMEOUT = float(os.environ.get("TIMEOUT", "30"))
