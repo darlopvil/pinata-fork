@@ -2617,7 +2617,16 @@ func profileFromPage(w http.ResponseWriter, r *http.Request, status int, page []
 		return false
 	}
 	res := pageResources(page)
-	if len(res["UserResource"]) == 0 {
+	users := res["UserResource"]
+	if len(users) == 0 || len(users[0].Data) == 0 || string(users[0].Data) == "null" {
+		if len(users) > 0 && users[0].Error != nil && users[0].Error.HTTPStatus == http.StatusNotFound {
+			// A profile that doesn't exist comes as a page (200) whose
+			// UserResource carries Pinterest's 404 (measured), remembered
+			// as one, as a missing pin is.
+			rememberFailure("guest", guest.origin()+"/"+strings.Trim(r.URL.Path, "/")+"/", http.StatusNotFound, 10*time.Minute)
+			renderErrorPage(w, r, http.StatusNotFound, "This profile doesn't exist.")
+			return false
+		}
 		pageUnreadable(w, r, "profile")
 		return false
 	}
@@ -3771,8 +3780,11 @@ func mergeJSON(dst, src map[string]any) {
 func restFields(m map[string]any) map[string]any {
 	out := map[string]any{}
 	images := map[string]any{}
+	videoList := m["__typename"] == "VideoList"
 	for k, v := range m {
 		switch {
+		case videoList && k != "__typename":
+			out[videoFormat(k)] = restValue(v)
 		case k == "id" || k == "__typename":
 		case k == "entityId":
 			out["id"] = v
@@ -3798,6 +3810,17 @@ func restValue(v any) any {
 		}
 	}
 	return v
+}
+
+// videoFormat is the name PinResource gives a video format that GraphQL
+// answers name in camelCase (measured): v720P is V_720P, vHLSV4 V_HLSV4,
+// vHLSV3MOBILE V_HLSV3_MOBILE.
+func videoFormat(k string) string {
+	f := "V_" + strings.ToUpper(strings.TrimPrefix(k, "v"))
+	if base, ok := strings.CutSuffix(f, "MOBILE"); ok && !strings.HasSuffix(base, "_") {
+		f = base + "_MOBILE"
+	}
+	return f
 }
 
 // snakeCase turns a camelCase key ("closeupUnifiedDescription") into
